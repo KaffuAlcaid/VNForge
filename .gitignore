@@ -1,0 +1,52 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[codz]
+*$py.class
+*.so
+*.pyd
+
+# Distribution / packaging / portable builds
+build/
+dist/
+wheels/
+*.egg-info/
+*.egg
+*.whl
+*.spec
+*.build/
+*.dist/
+*.onefile-build/
+
+# External native binaries (merged only when packaging portable .zip)
+/tools/
+*.exe
+*.dll
+
+# Portable runtime data, cache & unpacked game assets
+/data/
+VNForge_Output/
+Extractor_Output/
+Extractor_Log/
+ExtractKey_Output/
+StringHash/
+StringHashDumper_Output/
+Log/
+.vnforge/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Tooling & IDE caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.idea/
+.vscode/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini

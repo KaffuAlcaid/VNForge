@@ -1,0 +1,1 @@
+"""VNForge sprite workshop."""

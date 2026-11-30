@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vnforge"
+version = "0.2.0"
+description = "Visual novel sprite extractor and layer workshop"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+dependencies = [
+    "numpy>=1.24",
+    "Pillow>=10",
+    "PySide6>=6.6",
+]
+
+[project.gui-scripts]
+vnforge = "vnforge.app:main"
+
+[tool.setuptools.packages.find]
+include = ["vnforge*"]

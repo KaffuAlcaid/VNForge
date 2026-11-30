@@ -1,0 +1,636 @@
+"""Resolve game installations, archives, and loose artwork without inspecting save slots."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import zlib
+
+from .decoders.xp3 import XP3_MAGIC, read_xp3_index
+from .media import check, data_root, folder_tag, sanitize_folder_name, sniff, unpacked_dir
+from .plugins.dynamic_kirikiri import pe32
+
+XP3 = XP3_MAGIC
+RASTER = {"PNG", "JPEG", "BMP", "WEBP", "TLG0", "TLG5", "TLG6"}
+ARCHIVES = {".arc", ".pfs", ".paz", ".xp3", ".pak", ".pck", ".dat", ".zip"}
+GENERIC_GAME_SUBDIRS = {
+    "game",
+    "games",
+    "bin",
+    "app",
+    "data",
+    "files",
+    "gamedata",
+    "krkr",
+}
+SKIP = {
+    "directx",
+    "redist",
+    "_commonredist",
+    "system volume information",
+    "$recycle.bin",
+    "node_modules",
+    "__pycache__",
+    "extractor_log",
+    "extractkey_output",
+    "stringhashdumper_output",
+    "stringhash",
+    "log",
+}
+
+
+def gal_folder_name(root: Path) -> str:
+    """Resolve the folder name of the galgame installation itself."""
+    p = root.resolve()
+    dr = data_root().resolve()
+    if p != dr and p.is_relative_to(dr):
+        rel = p.relative_to(dr).parts
+        if rel and rel[0] not in ("_shared", "settings.ini"):
+            return sanitize_folder_name(rel[0])
+
+    if p.is_file():
+        p = p.parent
+
+    for ancestor in (p, *p.parents):
+        if (
+            ancestor.name.casefold() in ("extractor_output", "vnforge_output")
+            and ancestor.parent.name
+        ):
+            p = ancestor.parent
+            break
+
+    if p.name.casefold() in ("bst", "ev", "cg", "hcg"):
+        if p.parent.name.casefold() == "grp":
+            p = (
+                p.parent.parent.parent
+                if p.parent.parent.name.casefold() == "advdata"
+                and p.parent.parent.parent.name
+                else p.parent.parent
+            )
+        elif p.parent.name:
+            p = p.parent
+    elif p.name.casefold() == "g00" and p.parent.name:
+        p = p.parent
+
+    cur = p
+    for _ in range(3):
+        try:
+            has_install_marker = any(
+                f.is_file()
+                and f.suffix.lower() in {".exe", ".xp3", ".pfs", ".arc", ".pak"}
+                for f in cur.iterdir()
+            )
+        except OSError:
+            has_install_marker = False
+        if has_install_marker:
+            p = cur
+            break
+        if not cur.parent or cur.parent == cur or not cur.parent.name:
+            break
+        cur = cur.parent
+
+    if p.name.casefold() in GENERIC_GAME_SUBDIRS and p.parent.name:
+        p = p.parent
+
+    return folder_tag(p)
+
+
+def save_component(name: str) -> bool:
+    if re.fullmatch(r"(?:save(?:data|game)?s?|backup)(?:[ _.-].*|\d+)?", name, re.I):
+        return True
+    return any(tok in name for tok in ("存档", "セーブ", "原版备份"))
+
+
+def ignored(name: str, full_path: Path | None = None) -> bool:
+    if name.startswith(".") or name.casefold() in SKIP or save_component(name):
+        return True
+    if full_path is not None:
+        try:
+            rp = full_path.resolve()
+            dr = data_root().resolve()
+            if rp.is_relative_to(dr):
+                parts = rp.relative_to(dr).parts
+                if len(parts) >= 2 and parts[1].casefold() in ("cache", "maps"):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def children(root: Path) -> list[Path]:
+    return sorted(
+        (
+            p
+            for p in root.iterdir()
+            if not ignored(p.name, p)
+            and not p.is_symlink()
+            and not getattr(p, "is_junction", lambda: False)()
+        ),
+        key=lambda p: p.name.casefold(),
+    )
+
+
+@dataclass
+class Source:
+    kind: str
+    path: Path
+    games: tuple[Path, ...] = ()
+    archives: tuple[Path, ...] = ()
+    choices: tuple[Source, ...] = ()
+    containers: tuple = ()
+    selected_name: str = ""
+    asset_mode: str = "sprite"
+
+
+def head(p: Path) -> bytes:
+    try:
+        with p.open("rb") as f:
+            return f.read(64)
+    except OSError:
+        return b""
+
+
+def has_sig(p: Path) -> bool:
+    return p.with_name(p.name + ".sig").is_file()
+
+
+def archive_score(p: Path, asset_mode: str = "sprite"):
+    s = p.stem.casefold()
+    non_art = {
+        "bgm",
+        "voice",
+        "music",
+        "sound",
+        "script",
+        "scene",
+        "autoload",
+        "se",
+        "fonts",
+        "video",
+        "movie",
+        "bgimage",
+    }
+    if asset_mode == "cg":
+        return (
+            s == "evimage",
+            any(k in s for k in ("evimage", "event", "hcg", "cg", "still", "ev")),
+            s in {"graphic", "graphics"},
+            s not in (non_art | {"fgimage"}),
+            s == "data",
+            has_sig(p),
+        )
+    return (
+        s == "fgimage",
+        any(
+            k in s
+            for k in (
+                "fgimage",
+                "standing",
+                "tachie",
+                "chara",
+                "sprite",
+                "立绘",
+                "立ち絵",
+            )
+        ),
+        s in {"graphic", "graphics"},
+        s not in (non_art | {"evimage"}),
+        s == "data",
+        has_sig(p),
+    )
+
+
+def game_score(p: Path, root: Path):
+    stem = re.sub(r"[\W_]", "", p.stem.casefold())
+    folder = re.sub(r"[\W_]", "", root.name.casefold())
+    return has_sig(p), stem == folder, -len(p.name)
+
+
+def circus(root: Path, stop, asset_mode: str = "sprite"):
+    if asset_mode == "cg":
+        targets = (
+            ("advdata", "grp", "ev"),
+            ("advdata", "grp", "cg"),
+            ("advdata", "grp", "hcg"),
+            ("grp", "ev"),
+            ("grp", "cg"),
+            ("ev",),
+            ("cg",),
+            (),
+        )
+        direct_names = {"ev", "cg", "hcg"}
+    else:
+        targets = (("advdata", "grp", "bst"), ("grp", "bst"), ("bst",), ())
+        direct_names = {"bst"}
+
+    for prefix in targets:
+        if not prefix and root.name.casefold() not in direct_names:
+            continue
+        folder = root
+        for part in prefix:
+            folder = next(
+                (
+                    p
+                    for p in children(folder)
+                    if p.name.casefold() == part and p.is_dir()
+                ),
+                None,
+            )
+            if folder is None:
+                break
+        if folder:
+            members = []
+            cutins = []
+            for p in children(folder):
+                check(stop)
+                if not p.is_file():
+                    continue
+                sig = head(p)[:4]
+                if sig == b"CRXB":
+                    members.append(p)
+                elif sig == b"CRXG":
+                    (
+                        cutins
+                        if re.fullmatch(r"cut\d+[a-z]*", p.stem, re.I)
+                        else members
+                    ).append(p)
+            if members or cutins:
+                return Source(
+                    "circus",
+                    root,
+                    containers=tuple(members or cutins),
+                    asset_mode=asset_mode,
+                )
+    return None
+
+
+def g00_files(folder: Path, stop) -> tuple[Path, ...]:
+    found = []
+    for p in children(folder):
+        check(stop)
+        if p.is_file() and p.suffix.lower() == ".g00":
+            found.append(p)
+    return tuple(found)
+
+
+def pfs_source(path: Path, origin: Path, stop, asset_mode: str = "sprite"):
+    from .decoders.artemis import volumes
+
+    main = path.with_suffix("") if re.fullmatch(r"\.\d{3}", path.suffix) else path
+    if parts := volumes(main, stop):
+        return Source("artemis", origin, containers=parts, asset_mode=asset_mode)
+    return None
+
+
+def _has_raster_files(folder: Path, stop) -> bool:
+    from .intake import files
+
+    if not folder.is_dir() or folder.is_symlink():
+        return False
+    return any(sniff(head(f)) in RASTER for f in files(folder, stop))
+
+
+def hx_archive(p: Path) -> bool:
+    try:
+        with p.open("rb") as f:
+            f.seek(11)
+            pos = int.from_bytes(f.read(8), "little")
+            f.seek(pos)
+            flag = f.read(1)
+            if flag == b"\x80":
+                f.seek(8, 1)
+                pos = int.from_bytes(f.read(8), "little")
+                f.seek(pos)
+                flag = f.read(1)
+            if flag == b"\x01":
+                f.read(16)
+                header = zlib.decompressobj().decompress(f.read(4096), 64)
+            elif flag == b"\x00":
+                f.read(8)
+                header = f.read(64)
+            else:
+                return False
+            return header.startswith((b"Hxv4", b"HXv4", b"hxv4"))
+    except (ValueError, OverflowError, OSError, zlib.error):
+        return False
+
+
+def _xp3_needs_dynamic(archive: Path, games: list[Path]) -> bool:
+    known_static = any(p.name.casefold() == "dracuriot.exe" for p in games)
+    if known_static:
+        return False
+    if has_sig(archive) or hx_archive(archive):
+        return True
+    try:
+        state, _ = read_xp3_index(archive)
+    except (OSError, ValueError):
+        return bool(games)
+    return state in ("hxv4", "encrypted")
+
+
+def installation(
+    root: Path,
+    stop,
+    selected: Path | None = None,
+    name_hint: str = "",
+    asset_mode: str = "sprite",
+):
+    tag = name_hint or gal_folder_name(root)
+    if selected is None and (s := circus(root, stop, asset_mode)):
+        s.selected_name = tag
+        return s
+    archives: list[Path] = []
+    games: list[Path] = []
+    other: list[Path] = []
+    native: list[Path] = []
+    bgi: list[Path] = []
+    pna = []
+    loose_g00: list[Path] = []
+    if selected is None:
+        sub = next(
+            (p for p in children(root) if p.name.casefold() == "g00" and p.is_dir()),
+            None,
+        )
+        if sub or root.name.casefold() == "g00":
+            if found := g00_files(sub or root, stop):
+                return Source(
+                    "g00",
+                    root,
+                    containers=found,
+                    selected_name=tag,
+                    asset_mode=asset_mode,
+                )
+    for p in children(root):
+        check(stop)
+        if not p.is_file():
+            continue
+        suffix = p.suffix.lower()
+        if suffix == ".exe" and not re.search(
+            r"unins|bootstrap|patch|setup|crash|report|チェック|config", p.stem, re.I
+        ):
+            try:
+                if pe32(p):
+                    games.append(p)
+            except OSError:
+                pass
+        else:
+            b = head(p)
+            if b.startswith(XP3):
+                archives.append(p)
+            elif selected is None and b.startswith(b"pf8") and suffix == ".pfs":
+                if s := pfs_source(p, root, stop, asset_mode):
+                    s.selected_name = tag
+                    return s
+                other.append(p)
+            elif b.startswith(b"PNAP") and selected is None:
+                from .decoders.advhd import loose
+
+                pna.append(loose(p))
+            elif suffix == ".g00" or (
+                not suffix and b[:1] in (b"\x00", b"\x01", b"\x02")
+            ):
+                from .decoders.g00 import inspect
+
+                try:
+                    inspect(p)
+                except (ValueError, OSError):
+                    continue
+                loose_g00.append(p)
+            elif b[:4] in (b"CRXB", b"CRXG"):
+                native.append(p)
+            elif b[:12] in (b"PackFile    ", b"BURIKO ARC20"):
+                from .decoders.bgi import has_images
+
+                (bgi if has_images(p, portraits=(asset_mode != "cg")) else other).append(p)
+            elif suffix in ARCHIVES - {".dat"}:
+                arc_names = (
+                    {"event.arc", "cg.arc", "graphic.arc"}
+                    if asset_mode == "cg"
+                    else {"graphic.arc"}
+                )
+                if (selected == p and suffix == ".arc") or (
+                    selected is None and p.name.casefold() in arc_names
+                ):
+                    from .decoders.advhd import portraits
+
+                    if members := portraits(p, stop):
+                        return Source(
+                            "pna",
+                            root,
+                            containers=members,
+                            selected_name=tag,
+                            asset_mode=asset_mode,
+                        )
+                other.append(p)
+    games.sort(key=lambda p: game_score(p, root), reverse=True)
+    if selected is not None:
+        archives = [selected] if head(selected).startswith(XP3) else []
+        other = [] if archives else [selected]
+    elif pna and not archives:
+        return Source(
+            "pna", root, containers=tuple(pna), selected_name=tag, asset_mode=asset_mode
+        )
+    elif bgi and not archives:
+        return Source(
+            "bgi", root, containers=tuple(bgi), selected_name=tag, asset_mode=asset_mode
+        )
+    elif loose_g00 and not archives:
+        return Source(
+            "g00",
+            root,
+            containers=tuple(loose_g00),
+            selected_name=tag,
+            asset_mode=asset_mode,
+        )
+    elif native and not archives:
+        return Source(
+            "circus",
+            root,
+            containers=tuple(native),
+            selected_name=tag,
+            asset_mode=asset_mode,
+        )
+    if archives:
+        archives.sort(key=lambda p: archive_score(p, asset_mode), reverse=True)
+        target = archives[0]
+        portable_unpacked = unpacked_dir(tag, target.stem)
+        if _has_raster_files(portable_unpacked, stop):
+            return Source(
+                "directory",
+                portable_unpacked,
+                selected_name=tag,
+                asset_mode=asset_mode,
+            )
+        dynamic = _xp3_needs_dynamic(target, games)
+        legacy_unpacked = (
+            root / ("Extractor_Output" if dynamic else "VNForge_Output") / target.stem
+        )
+        if _has_raster_files(legacy_unpacked, stop):
+            return Source(
+                "directory",
+                legacy_unpacked,
+                selected_name=tag,
+                asset_mode=asset_mode,
+            )
+        return Source(
+            "dynamic" if dynamic else "static",
+            root,
+            tuple(games),
+            tuple(archives),
+            selected_name=tag,
+            asset_mode=asset_mode,
+        )
+    if other:
+        sorted_other = tuple(
+            sorted(other, key=lambda p: archive_score(p, asset_mode), reverse=True)
+        )
+        portable_unpacked = unpacked_dir(tag, sorted_other[0].stem)
+        if _has_raster_files(portable_unpacked, stop):
+            return Source(
+                "directory",
+                portable_unpacked,
+                selected_name=tag,
+                asset_mode=asset_mode,
+            )
+        return Source(
+            "static",
+            root,
+            tuple(games),
+            sorted_other,
+            selected_name=tag,
+            asset_mode=asset_mode,
+        )
+    return None
+
+
+def _with_meta(src: Source, tag: str, asset_mode: str) -> Source:
+    if not src.selected_name:
+        src.selected_name = tag
+    src.asset_mode = asset_mode
+    return src
+
+
+def discover(path: str | Path, stop, asset_mode: str = "sprite") -> Source:
+    path = Path(path).resolve()
+    if not path.exists():
+        raise ValueError("找不到所选文件或目录")
+    if any(save_component(p) for p in path.parts):
+        raise ValueError("这里是游戏存档目录，仅含进度和缩略截图。请打开游戏安装目录。")
+
+    tag = gal_folder_name(path)
+
+    dr = data_root().resolve()
+    if path.is_dir() and path != dr and path.is_relative_to(dr):
+        rel = path.relative_to(dr).parts
+        if len(rel) == 1 and (path / "unpacked").is_dir():
+            sub_unpacked = [p for p in (path / "unpacked").iterdir() if p.is_dir()]
+            if sub_unpacked:
+                sub_unpacked.sort(
+                    key=lambda p: archive_score(p, asset_mode), reverse=True
+                )
+                target_dir = sub_unpacked[0]
+            else:
+                target_dir = path / "unpacked"
+            return Source(
+                "directory", target_dir, selected_name=tag, asset_mode=asset_mode
+            )
+
+    if path.is_file():
+        if path.name.lower().endswith(".xp3.sig"):
+            path = path.with_suffix("")
+        if not path.is_file():
+            raise ValueError("找不到对应的游戏封包")
+        b = head(path)
+        if b.startswith(b"pf8"):
+            if s := pfs_source(path, path, stop, asset_mode):
+                return _with_meta(s, tag, asset_mode)
+        if b.startswith(b"PNAP"):
+            from .decoders.advhd import loose
+
+            return Source(
+                "pna",
+                path,
+                containers=(loose(path),),
+                selected_name=tag,
+                asset_mode=asset_mode,
+            )
+        if path.suffix.lower() == ".g00" or (
+            not path.suffix and b[:1] in (b"\x00", b"\x01", b"\x02")
+        ):
+            from .decoders.g00 import inspect
+
+            inspect(path)
+            return Source(
+                "g00",
+                path,
+                containers=(path,),
+                selected_name=tag,
+                asset_mode=asset_mode,
+            )
+        if b[:12] in (b"PackFile    ", b"BURIKO ARC20"):
+            from .decoders.bgi import has_images
+
+            if has_images(path, portraits=False):
+                return Source(
+                    "bgi",
+                    path,
+                    containers=(path,),
+                    selected_name=tag,
+                    asset_mode=asset_mode,
+                )
+        if b[:4] in (b"CRXB", b"CRXG"):
+            return Source(
+                "circus",
+                path,
+                containers=(path,),
+                selected_name=tag,
+                asset_mode=asset_mode,
+            )
+        if sniff(b) in RASTER:
+            return Source("image", path, selected_name=tag, asset_mode=asset_mode)
+        if path.suffix.lower() == ".exe":
+            path = path.parent
+        elif (
+            b.startswith(XP3)
+            or path.suffix.lower() in ARCHIVES
+            or b.startswith(b"PK\x03\x04")
+        ):
+            if s := installation(path.parent, stop, path, name_hint=tag, asset_mode=asset_mode):
+                return s
+            raise ValueError("暂时无法从该封包读取图像。")
+        else:
+            raise ValueError("暂时无法从该文件读取图像，请打开游戏安装目录或封包。")
+
+    if path.suffix.lower() == ".pna" and any(path.glob("unk_*.png")):
+        raise ValueError(
+            "该目录仅剩拆散的 PNG 且缺少图层坐标，请打开原游戏的 Graphic.arc 或原始 PNA 文件。"
+        )
+    if s := installation(path, stop, name_hint=tag, asset_mode=asset_mode):
+        return s
+    matches = []
+    for child in children(path):
+        check(stop)
+        if not child.is_dir():
+            continue
+        try:
+            found = installation(child, stop, asset_mode=asset_mode)
+            if not found:
+                dirs = [p for p in children(child) if p.is_dir()]
+                if len(dirs) == 1:
+                    found = installation(dirs[0], stop, asset_mode=asset_mode)
+            if found:
+                matches.append(found)
+        except (PermissionError, FileNotFoundError):
+            continue
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        return Source(
+            "library",
+            path,
+            choices=tuple(matches),
+            selected_name=tag,
+            asset_mode=asset_mode,
+        )
+    return Source("directory", path, selected_name=tag, asset_mode=asset_mode)
