@@ -462,23 +462,80 @@ def _build_sprite_sheets(bodies: list[Probe], patches: list[Probe]) -> list[Shee
                 face_rank += 1
         sheets.append(Sheet(role, pose_id, sz, layers, b_list[0].path))
 
-    # 2. Group remaining self-contained cutout sprites by (role, pose_stem, size)
+    # 2. Group remaining self-contained cutout sprites structurally:
+    # Determine per (role, prefix, canvas_size) whether digits encode expression
+    # (RealLive/Siglus: CGHR<10..33><outfit/arm>, CGM_AK<10..25><pose>) or pose.
     rem_bodies = [b for b in bodies if b.path not in paired_bodies]
     rem_shared = _common_alpha_prefix([b.path.stem for b in rem_bodies])
-    pose_clusters: dict[tuple[str, str, tuple[int, int]], list[Probe]] = defaultdict(list)
-    for b in rem_bodies:
-        role, pose_key = _infer_role_and_pose(b.path.stem, rem_shared)
-        pose_clusters[role, pose_key, b.info.size].append(b)
 
-    for (role, pose_key, sz), cluster in sorted(pose_clusters.items()):
+    series_map: dict[tuple[str, str, tuple[int, int]], list[tuple[str, str, Probe]]] = defaultdict(list)
+    unparsed_clusters: dict[tuple[str, str, tuple[int, int]], list[Probe]] = defaultdict(list)
+
+    for b in rem_bodies:
+        role, fallback_pose = _infer_role_and_pose(b.path.stem, rem_shared)
+        pm = POSE_STEM_RE.match(b.path.stem)
+        if pm:
+            prefix_raw, num_str, suffix_raw = pm[1], pm[2], pm[3]
+            series_map[role, prefix_raw.upper(), b.info.size].append((num_str, suffix_raw, b))
+        else:
+            unparsed_clusters[role, fallback_pose, b.info.size].append(b)
+
+    pose_clusters: list[tuple[str, str, tuple[int, int], list[Probe]]] = []
+
+    for (role, prefix_up, sz), items in sorted(series_map.items()):
+        by_suf: dict[str, list[Probe]] = defaultdict(list)
+        by_num: dict[str, list[Probe]] = defaultdict(list)
+        for num_str, suf, b in items:
+            by_suf[suf].append(b)
+            by_num[num_str].append(b)
+
+        def _box_consistency(grouped: dict[str, list[Probe]]) -> float:
+            total_n = 0
+            modal_hits = 0
+            for lst in grouped.values():
+                if len(lst) < 2:
+                    continue
+                top_cnt = Counter(p.box for p in lst).most_common(1)[0][1]
+                modal_hits += top_cnt
+                total_n += len(lst)
+            return (modal_hits / total_n) if total_n else 0.0
+
+        c_suf = _box_consistency(by_suf)
+        c_num = _box_consistency(by_num)
+        # When holding suffix fixed (varying number) keeps silhouette box invariant
+        # more than holding number fixed, or when numbers outnumber suffixes on equal grids,
+        # numbers are facial expressions and suffixes are outfit/arm poses.
+        digits_are_expressions = (
+            len(by_num) > 1
+            and (
+                c_suf > c_num + 0.05
+                or (abs(c_suf - c_num) <= 0.05 and len(by_num) > len(by_suf))
+            )
+        )
+
+        if digits_are_expressions:
+            for suf, cluster in sorted(by_suf.items(), key=lambda kv: (kv[0] != "", kv[0].swapcase())):
+                pose_name = f"{prefix_up}_{suf}" if suf else prefix_up
+                cluster_sorted = sorted(cluster, key=lambda p: p.path.stem.casefold())
+                pose_clusters.append((role, pose_name, sz, cluster_sorted))
+        else:
+            for num_str, cluster in sorted(by_num.items()):
+                pose_name = f"{prefix_up}{num_str}"
+                cluster_sorted = sorted(cluster, key=lambda p: p.path.stem.casefold())
+                pose_clusters.append((role, pose_name, sz, cluster_sorted))
+
+    for (role, fallback_pose, sz), cluster in sorted(unparsed_clusters.items()):
+        pose_clusters.append((role, fallback_pose, sz, cluster))
+
+    for role, pose_key, sz, cluster in pose_clusters:
         group_label = ("表情",) if len(cluster) > 1 else ("立绘",)
-        # Estimate head focus box on upper portion of the silhouette for 3-col expression cards
+        # Tight face focus box so portraits.face_preview (1.68x framing) crops cleanly around the head
         bx, by, cw, ch = cluster[0].box
         head_box = (
-            bx + round(cw * 0.15),
-            by,
-            max(48, round(cw * 0.70)),
-            max(48, round(ch * 0.36)),
+            bx + round(cw * 0.26),
+            by + round(ch * 0.13),
+            max(44, round(cw * 0.48)),
+            max(44, round(ch * 0.28)),
         )
         layers = [
             Layer(
