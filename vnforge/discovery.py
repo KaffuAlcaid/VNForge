@@ -213,13 +213,15 @@ def circus(root: Path, stop, asset_mode: str = "sprite"):
             ("advdata", "grp", "ev"),
             ("advdata", "grp", "cg"),
             ("advdata", "grp", "hcg"),
+            ("advdata", "grp", "bg"),
             ("grp", "ev"),
             ("grp", "cg"),
+            ("grp", "bg"),
             ("ev",),
             ("cg",),
             (),
         )
-        direct_names = {"ev", "cg", "hcg"}
+        direct_names = {"ev", "cg", "hcg", "bg"}
     else:
         targets = (("advdata", "grp", "bst"), ("grp", "bst"), ("bst",), ())
         direct_names = {"bst"}
@@ -240,11 +242,14 @@ def circus(root: Path, stop, asset_mode: str = "sprite"):
             if folder is None:
                 break
         if folder:
+            is_bg_dir = folder.name.casefold() == "bg"
             members = []
             cutins = []
             for p in children(folder):
                 check(stop)
                 if not p.is_file():
+                    continue
+                if is_bg_dir and p.stem.lower().startswith(("bg", "map_", "black", "white")):
                     continue
                 sig = head(p)[:4]
                 if sig == b"CRXB":
@@ -404,15 +409,11 @@ def installation(
 
                 (bgi if has_images(p, portraits=(asset_mode != "cg")) else other).append(p)
             elif suffix in ARCHIVES - {".dat"}:
-                arc_names = (
-                    {"event.arc", "cg.arc", "graphic.arc"}
-                    if asset_mode == "cg"
-                    else {"graphic.arc"}
-                )
-                if (selected == p and suffix == ".arc") or (
-                    selected is None and p.name.casefold() in arc_names
+                if asset_mode == "sprite" and (
+                    (selected == p and suffix == ".arc")
+                    or (selected is None and p.name.casefold() == "graphic.arc")
                 ):
-                    from .decoders.advhd import portraits
+                    from .decoders.advhd import event_cgs, portraits
 
                     if members := portraits(p, stop):
                         return Source(
@@ -422,7 +423,32 @@ def installation(
                             selected_name=tag,
                             asset_mode=asset_mode,
                         )
+                    if selected == p and (cg_m := event_cgs([p], stop)):
+                        return Source(
+                            "pna",
+                            root,
+                            containers=cg_m,
+                            selected_name=tag,
+                            asset_mode="cg",
+                        )
                 other.append(p)
+    if asset_mode == "cg":
+        arc_candidates = (
+            [selected]
+            if (selected is not None and selected.suffix.lower() == ".arc")
+            else [p for p in other if p.suffix.lower() == ".arc"]
+        )
+        if arc_candidates:
+            from .decoders.advhd import event_cgs
+
+            if cg_members := event_cgs(arc_candidates, stop):
+                return Source(
+                    "pna",
+                    root,
+                    containers=cg_members,
+                    selected_name=tag,
+                    asset_mode=asset_mode,
+                )
     games.sort(key=lambda p: game_score(p, root), reverse=True)
     if selected is not None:
         archives = [selected] if head(selected).startswith(XP3) else []

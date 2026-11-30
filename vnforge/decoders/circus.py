@@ -284,20 +284,61 @@ def index_file(path, stop):
 
 
 def library(job, stop, log, progress):
-    result = []
+    import re
+
+    raw_sheets = []
     bad = 0
     for i, p in enumerate(job.containers, 1):
         check(stop)
         try:
-            result.extend(index_file(p, stop))
+            raw_sheets.extend(index_file(p, stop))
         except (ValueError, OSError, IndexError) as e:
             bad += 1
             log("warn", f"{p.name}：{e}")
-        progress(i, len(job.containers), "正在读取立绘目录")
+        progress(i, len(job.containers), "正在读取 CRX 图像目录")
+
+    # Cluster standalone CRXG event CG variants (e.g. dc4_ev_asa01a..c) into multi-diff sheets
+    result = []
+    singles = defaultdict(list)
+    for s in raw_sheets:
+        if s.character == "独立插图" and len(s.layers) == 1:
+            stem = s.name
+            m = re.match(r"^(?:[a-z0-9]+_)?(?:ev|cg|hcg)_([a-z]+)(\d+)", stem, re.I)
+            if m:
+                role = m[1].upper()
+                scene = stem[: m.end()].upper()
+            else:
+                m2 = re.match(r"^([a-z_]*?[a-z]+)(\d+)", stem, re.I)
+                role = m2[1].strip("_").upper() if m2 else "CG"
+                scene = (m2[1] + m2[2]).upper() if m2 else stem.upper()
+            singles[role, scene, s.size].append(s)
+        else:
+            result.append(s)
+
+    for (role, scene, sz), group_sheets in sorted(singles.items()):
+        grp_name = ("CG",) if len(group_sheets) == 1 else ("CG 底图",)
+        layers = []
+        for idx, gs in enumerate(group_sheets):
+            l0 = gs.layers[0]
+            layers.append(
+                Layer(
+                    l0.asset,
+                    gs.name,
+                    grp_name,
+                    l0.x,
+                    l0.y,
+                    l0.opacity,
+                    idx,
+                    l0.match,
+                    visible=(idx == 0),
+                )
+            )
+        result.append(Sheet(role, scene, sz, layers, group_sheets[0].source))
+
     if not result:
-        raise ValueError("这组图像还不能读取，没有导入立绘。")
+        raise ValueError("这组图像还不能读取，没有导入图像。")
     log(
         "success",
-        f"已读取 {len(job.containers) - bad} 个文件，{len(result)} 个姿态；图像按需打开。",
+        f"已读取 {len(job.containers) - bad} 个文件，共 {len(result)} 个画布",
     )
     return result

@@ -189,13 +189,14 @@ def image(name, entry, allow_zero_pos=False):
     raise ValueError(f"缺少有效的 PNG 坐标：{name}")
 
 
-def _cg_library(entries, job, stop, log, progress):
+def _cg_library(entries, names_map, job, stop, log, progress):
     from collections import defaultdict
 
-    cg_keys = sorted(
-        k
-        for k in entries
-        if k.startswith(("image/ev/", "image/cg/")) and k.endswith(".png")
+    ev_keys = sorted(
+        k for k in entries if k.startswith("image/ev/") and k.endswith(".png")
+    )
+    cg_keys = ev_keys or sorted(
+        k for k in entries if k.startswith("image/cg/") and k.endswith(".png")
     )
     if not cg_keys:
         return []
@@ -205,20 +206,25 @@ def _cg_library(entries, job, stop, log, progress):
             check(stop)
         parts = k.split("/")
         stem = Path(parts[-1]).stem
-        folder_role = parts[2].upper() if len(parts) > 3 else ""
-        m = re.match(r"^([a-z_]*?[a-z]+)(\d+)", stem, re.I)
-        group_stem = (m[1] + m[2]).upper() if m else stem[:6].upper()
-        role = folder_role or (m[1].upper().strip("_") if m else "CG")
+        folder = parts[2] if len(parts) > 3 else stem
+        is_zoom = stem.lower().startswith("z") and not folder.lower().startswith("z")
+
+        # Extract character token (e.g. ev_ivu_c01 -> ivu -> イヴ)
+        m_role = re.match(r"^(?:ev|cg|hcg)[_-]([a-z0-9]+?)(?:[_-][a-z]?\d+.*)?$", folder, re.I)
+        code = m_role[1].lower() if m_role else ""
+        role = names_map.get(code) or (code.upper() if code else folder[:6].upper())
+        scene = (folder.upper() + (" (特写)" if is_zoom else "")) if len(parts) > 3 else stem[:6].upper()
+
         try:
             im = image(k, entries[k], allow_zero_pos=True)
         except ValueError:
             continue
-        clusters[role, group_stem].append((stem, im))
+        clusters[role, scene].append((stem, im))
         if idx == 1 or idx == len(cg_keys) or idx % 64 == 0:
             progress(idx, len(cg_keys), "正在扫描 PF8 事件 CG")
 
     sheets = []
-    for (role, group_stem), items in sorted(clusters.items()):
+    for (role, scene), items in sorted(clusters.items()):
         x0 = min(im.x for _, im in items)
         y0 = min(im.y for _, im in items)
         size = (
@@ -233,7 +239,7 @@ def _cg_library(entries, job, stop, log, progress):
         base_size = items[0][1].size
         for rank, (stem, im) in enumerate(items):
             is_patch = rank > 0 and im.size != base_size
-            grp = ("表情",) if is_patch else (("CG",) if len(items) == 1 else ("差分",))
+            grp = ("表情",) if is_patch else (("CG",) if len(items) == 1 else ("CG 底图",))
             layers.append(
                 Layer(
                     im,
@@ -247,7 +253,7 @@ def _cg_library(entries, job, stop, log, progress):
                     visible=(rank == 0),
                 )
             )
-        sheets.append(Sheet(role, group_stem, size, layers, job.containers[0] / group_stem))
+        sheets.append(Sheet(role, scene, size, layers, job.containers[0] / scene))
     return sheets
 
 
@@ -255,13 +261,6 @@ def library(job, stop, log, progress):
     entries = {}
     for path in job.containers:
         entries.update(index(path, stop))
-    if getattr(job, "asset_mode", "sprite") == "cg":
-        cg_sheets = _cg_library(entries, job, stop, log, progress)
-        if cg_sheets:
-            log("success", f"已读取 {len(cg_sheets)} 组 CG 画布")
-            return cg_sheets
-        log("warn", "未在 PF8 包内找到独立 CG 目录，回退读取立绘")
-    table = gallery(entries[GALLERY].read(2 << 20).decode("utf-8-sig"))
     names = {}
     if NAMES in entries:
         data = entries[NAMES].read(2 << 20).decode("utf-8-sig")
@@ -271,6 +270,13 @@ def library(job, stop, log, progress):
                 data,
             )
         )
+    if getattr(job, "asset_mode", "sprite") == "cg":
+        cg_sheets = _cg_library(entries, names, job, stop, log, progress)
+        if cg_sheets:
+            log("success", f"已读取 {len(cg_sheets)} 组 CG 画布")
+            return cg_sheets
+        log("warn", "未在 PF8 包内找到独立 CG 目录，回退读取立绘")
+    table = gallery(entries[GALLERY].read(2 << 20).decode("utf-8-sig"))
     sheets, images = [], {}
     roles = [v for k, v in table.items() if isinstance(k, int)]
     for number, role in enumerate(roles, 1):
