@@ -34,6 +34,25 @@ EXCLUDED_MODULES = [
     "pydoc",
     "doctest",
     "xmlrpc",
+    "ssl",
+    "_ssl",
+    "sqlite3",
+    "http",
+    "email",
+    "setuptools",
+    "pkg_resources",
+    "PIL._avif",
+    "PIL.AvifImagePlugin",
+    "PIL.ImageTk",
+    "PIL.SpiderImagePlugin",
+    "PIL.PdfImagePlugin",
+    "PIL.PdfParser",
+    "numpy.random",
+    "numpy.fft",
+    "numpy.polynomial",
+    "numpy.testing",
+    "numpy.f2py",
+    "numpy.matlib",
     "PySide6.QtWebEngineCore",
     "PySide6.QtWebEngineWidgets",
     "PySide6.QtQuick",
@@ -139,6 +158,44 @@ def render_app_icon(ico_path: Path) -> None:
     )
 
 
+def prune_runtime(app_dir: Path) -> None:
+    """Remove unused Qt C++ subsystems, Mesa software GL, AVIF codec, and non-zh translations."""
+    rt = app_dir / "runtime"
+    pyside = rt / "PySide6"
+
+    patterns = [
+        "opengl32sw.dll",
+        "Qt6Quick*.dll",
+        "Qt6Qml*.dll",
+        "Qt6Pdf*.dll",
+        "Qt6Network*.dll",
+        "Qt6OpenGL*.dll",
+        "Qt6VirtualKeyboard*.dll",
+        "Qt6ShaderTools*.dll",
+        "plugins/imageformats/qpdf.dll",
+        "plugins/imageformats/qicns.dll",
+        "plugins/imageformats/qtga.dll",
+        "plugins/imageformats/qwbmp.dll",
+        "plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll",
+        "plugins/generic/qtuiotouchplugin.dll",
+    ]
+    for pat in patterns:
+        for f in pyside.glob(pat):
+            if f.is_file():
+                f.unlink()
+
+    trans_dir = pyside / "translations"
+    if trans_dir.is_dir():
+        for qm in trans_dir.glob("*.qm"):
+            if "zh_CN" not in qm.name:
+                qm.unlink()
+
+    for extra_pat in ("PIL/_avif*.pyd", "libssl*.dll", "_ssl.pyd"):
+        for f in rt.glob(extra_pat):
+            if f.is_file():
+                f.unlink()
+
+
 def smoke_test_exe(app_dir: Path) -> None:
     exe = app_dir / "VNForge.exe"
     if not exe.is_file():
@@ -160,7 +217,7 @@ def smoke_test_exe(app_dir: Path) -> None:
 def zip_app_folder(stage_dist: Path, app_dir: Path, zip_out: Path) -> None:
     zip_out.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = zip_out.with_suffix(".zip.tmp")
-    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for file in sorted(app_dir.rglob("*")):
             if file.is_file():
                 arcname = file.relative_to(stage_dist).as_posix()
@@ -253,6 +310,7 @@ def build_distributions(
         subprocess.run(cmd, cwd=REPO_ROOT, check=True)
 
         app_dir = stage_dist / "VNForge"
+        prune_runtime(app_dir)
         shutil.copy2(REPO_ROOT / "LICENSE", app_dir / "LICENSE")
         shutil.copy2(REPO_ROOT / "README.md", app_dir / "README.md")
 
