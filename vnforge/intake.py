@@ -151,6 +151,10 @@ def run(job: Job, stop, log, progress):
         from .decoders.artemis import library
 
         return library(job, stop, log, progress)
+    if job.mode == "fvp":
+        from .decoders.fvp import library
+
+        return library(job, stop, log, progress)
 
     allowed = intake(job, stop, log, progress)
     job.root = job.root.resolve()

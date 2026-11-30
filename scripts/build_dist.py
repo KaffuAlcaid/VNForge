@@ -78,6 +78,7 @@ HIDDEN_IMPORTS = [
     "vnforge.decoders.artemis",
     "vnforge.decoders.advhd",
     "vnforge.decoders.bgi",
+    "vnforge.decoders.fvp",
     "PySide6.QtSvg",
 ]
 

@@ -78,7 +78,7 @@ def gal_folder_name(root: Path) -> str:
         try:
             has_install_marker = any(
                 f.is_file()
-                and f.suffix.lower() in {".exe", ".xp3", ".pfs", ".arc", ".pak"}
+                and f.suffix.lower() in {".exe", ".xp3", ".pfs", ".arc", ".pak", ".bin"}
                 for f in cur.iterdir()
             )
         except OSError:
@@ -350,6 +350,7 @@ def installation(
     other: list[Path] = []
     native: list[Path] = []
     bgi: list[Path] = []
+    fvp_bins: list[Path] = []
     pna = []
     loose_g00: list[Path] = []
     if selected is None:
@@ -407,7 +408,13 @@ def installation(
             elif b[:12] in (b"PackFile    ", b"BURIKO ARC20"):
                 from .decoders.bgi import has_images
 
-                (bgi if has_images(p, portraits=(asset_mode != "cg")) else other).append(p)
+                if has_images(p, portraits=(asset_mode != "cg")):
+                    bgi.append(p)
+            elif suffix == ".bin" and selected is None:
+                from .decoders.fvp import is_fvp_image_archive
+
+                if is_fvp_image_archive(p):
+                    fvp_bins.append(p)
             elif suffix in ARCHIVES - {".dat"}:
                 if asset_mode == "sprite" and (
                     (selected == p and suffix == ".arc")
@@ -460,6 +467,16 @@ def installation(
     elif bgi and not archives:
         return Source(
             "bgi", root, containers=tuple(bgi), selected_name=tag, asset_mode=asset_mode
+        )
+    elif fvp_bins and not archives:
+        from .decoders.fvp import select_fvp_containers
+
+        return Source(
+            "fvp",
+            root,
+            containers=select_fvp_containers(fvp_bins, asset_mode),
+            selected_name=tag,
+            asset_mode=asset_mode,
         )
     elif loose_g00 and not archives:
         return Source(
@@ -597,9 +614,20 @@ def discover(path: str | Path, stop, asset_mode: str = "sprite") -> Source:
         if b[:12] in (b"PackFile    ", b"BURIKO ARC20"):
             from .decoders.bgi import has_images
 
-            if has_images(path, portraits=False):
+            if has_images(path, portraits=(asset_mode != "cg"), explicit=True):
                 return Source(
                     "bgi",
+                    path,
+                    containers=(path,),
+                    selected_name=tag,
+                    asset_mode=asset_mode,
+                )
+        if path.suffix.lower() == ".bin":
+            from .decoders.fvp import is_fvp_image_archive
+
+            if is_fvp_image_archive(path):
+                return Source(
+                    "fvp",
                     path,
                     containers=(path,),
                     selected_name=tag,

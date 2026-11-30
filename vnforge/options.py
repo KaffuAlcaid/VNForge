@@ -88,7 +88,7 @@ class Preferences:
         if mode == "image":
             job.root = source.path.parent
             job.selected_file = source.path
-        elif mode in ("circus", "g00", "bgi", "pna", "artemis"):
+        elif mode in ("circus", "g00", "bgi", "pna", "artemis", "fvp"):
             job.mode = mode
             job.containers = source.containers
             if mode == "bgi":

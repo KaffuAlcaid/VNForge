@@ -198,6 +198,90 @@ class Table:
     rows: list[Row]
 
 
+GUIDE_LAYER_NAMES = {
+    "顔表示",
+    "顔領域",
+    "顔枠",
+    "顔位置",
+    "目パチ領域",
+    "口パク領域",
+    "face_rect",
+    "背景",
+    "用紙",
+}
+
+
+def parse_sinfo(folder: Path, stem: str) -> tuple[set[str], set[str], set[str]]:
+    """Parse optional KiriKiri <stem>_info.txt (dress/face layer role table)."""
+    from .media import decode
+
+    info_path = folder / f"{stem}_info.txt"
+    if not info_path.is_file():
+        return set(), set(), set()
+    try:
+        raw_text = decode(info_path.read_bytes())
+    except OSError:
+        return set(), set(), set()
+    if not raw_text:
+        return set(), set(), set()
+
+    dresses: set[str] = set()
+    face_groups: dict[str, list[str]] = defaultdict(list)
+    for line in raw_text.splitlines():
+        cols = [c.strip() for c in line.split("\t") if c.strip()]
+        if len(cols) < 4:
+            continue
+        kind = cols[0].lower()
+        if kind == "dress":
+            dresses.add(cols[-1])
+        elif kind == "face":
+            face_groups[cols[1]].append(cols[-1])
+
+    primary_faces: set[str] = set()
+    overlay_faces: set[str] = set()
+    for layers in face_groups.values():
+        if len(layers) == 1:
+            primary_faces.add(layers[0])
+    for layers in face_groups.values():
+        if len(layers) >= 2:
+            if not any(l in primary_faces for l in layers):
+                primary_faces.add(layers[0])
+            for l in layers:
+                if l not in primary_faces:
+                    overlay_faces.add(l)
+    return dresses, primary_faces, overlay_faces
+
+
+def _is_solid_paper_layer(asset: Asset, canvas_size: tuple[int, int], layer_size: tuple[int, int]) -> bool:
+    """Detect leftover full-canvas solid drafting-paper layers (e.g. white PSD background)."""
+    cw, ch = canvas_size
+    lw, lh = layer_size
+    if lw < cw * 0.85 or lh < ch * 0.85:
+        return False
+    try:
+        with asset.open_image() as im:
+            w, h = im.size
+            if w < 16 or h < 16:
+                return False
+            corners = [
+                im.getpixel((0, 0)),
+                im.getpixel((w - 1, 0)),
+                im.getpixel((0, h - 1)),
+                im.getpixel((w - 1, h - 1)),
+                im.getpixel((w // 2, 2)),
+                im.getpixel((w // 2, h - 3)),
+            ]
+            if any(px[3] < 250 for px in corners):
+                return False
+            r0, g0, b0, _ = corners[0]
+            return all(
+                abs(px[0] - r0) <= 6 and abs(px[1] - g0) <= 6 and abs(px[2] - b0) <= 6
+                for px in corners[1:]
+            )
+    except Exception:
+        return False
+
+
 def parse_table(f: Path, s: str) -> Table:
     lines = s.lstrip().splitlines()
     fields = next(csv.reader([lines[0].lstrip("#")], delimiter="\t"))
@@ -210,22 +294,53 @@ def parse_table(f: Path, s: str) -> Table:
     def n(r, k, d=0):
         return int(r.get(k) or d)
 
+    stem = re.sub(r"_\d+$", "", f.stem)
+    sinfo_dress, sinfo_face, sinfo_overlay = parse_sinfo(f.parent, stem)
+    has_sinfo = bool(sinfo_dress or sinfo_face or sinfo_overlay)
+
     groups = {r["layer_id"]: r for r in records if r["layer_type"] in {"1", "2"}}
     face_slots = {
         (n(r, "left"), n(r, "top"), n(r, "width"), n(r, "height"))
         for r in records
         if r["layer_type"] == "0"
         and not r.get("group_layer_id")
-        and (r.get("name") or "").strip() in {"ベース表情", "基本表情", "表情"}
+        and (
+            (r.get("name") or "").strip() in {"ベース表情", "基本表情", "表情"}
+            or (r.get("name") or "").strip() in sinfo_face
+        )
     }
+    max_body_area = max(
+        (
+            n(r, "width") * n(r, "height")
+            for r in records
+            if r["layer_type"] == "0"
+            and (r.get("name") or "").strip() not in GUIDE_LAYER_NAMES
+        ),
+        default=1,
+    )
 
-    def inferred_group(x, y, w, h):
+    def inferred_group(r, x, y, w, h):
+        raw_name = (r.get("name") or "").strip()
+        if raw_name in sinfo_overlay:
+            return ("面部叠加",)
+        if raw_name in sinfo_face:
+            return ("表情",)
+        if raw_name in sinfo_dress:
+            return ("身体 / 服装",)
+
+        blend_type = n(r, "type", 13)
         for fx, fy, fw, fh in face_slots:
-            area = max(0, min(x + w, fx + fw) - max(x, fx)) * max(
+            inter = max(0, min(x + w, fx + fw) - max(x, fx)) * max(
                 0, min(y + h, fy + fh) - max(y, fy)
             )
-            if area and area / (w * h + fw * fh - area) >= 0.55:
-                return ("表情",)
+            if inter:
+                iou = inter / (w * h + fw * fh - inter)
+                if iou >= 0.55 and blend_type == 13:
+                    return ("表情",)
+                if w * h <= max_body_area * 0.12 and (blend_type != 13 or inter / (w * h) >= 0.25):
+                    return ("面部叠加",)
+        if blend_type != 13 and w * h <= max_body_area * 0.15:
+            return ("面部叠加",)
         return ("身体 / 服装",)
 
     canvas, rows = None, []
@@ -236,6 +351,12 @@ def parse_table(f: Path, s: str) -> Table:
             continue
         if r["layer_type"] != "0" or min(size) < 1:
             continue
+        raw_name = (r.get("name") or "").strip()
+        if not r.get("group_layer_id"):
+            if raw_name in GUIDE_LAYER_NAMES:
+                continue
+            if has_sinfo and raw_name and raw_name not in (sinfo_dress | sinfo_face | sinfo_overlay):
+                continue
         names, seen = [], set()
         parent = r.get("group_layer_id")
         while parent in groups and parent not in seen:
@@ -243,17 +364,18 @@ def parse_table(f: Path, s: str) -> Table:
             gr = groups[parent]
             names.append(gr["name"] or parent)
             parent = gr.get("group_layer_id")
+        grp = tuple(reversed(names)) or inferred_group(r, n(r, "left"), n(r, "top"), *size)
+        vis = False if grp == ("面部叠加",) else (n(r, "visible", 1) != 0)
         rows.append(
             Row(
                 r["layer_id"],
-                r["name"] or r["layer_id"],
+                raw_name or r["layer_id"],
                 n(r, "left"),
                 n(r, "top"),
                 size,
-                tuple(reversed(names))
-                or inferred_group(n(r, "left"), n(r, "top"), *size),
+                grp,
                 max(0, min(255, n(r, "opacity", 255))),
-                n(r, "visible", 1) != 0,
+                vis,
                 -i,
             )
         )
@@ -363,6 +485,16 @@ def catalog(root: Path, assets: list[Asset], tables: list[Table], names: Names, 
         for a in images:
             if a not in assigned:
                 loose[a.size].append(a)
+        # Identify full-res master tables so downscaled mipmaps (<stem>_0.txt) are deduplicated
+        master_ids: dict[str, tuple[int, tuple[str, ...]]] = {}
+        for t in local:
+            t_stem = Path(names.file(t.file)).stem
+            if not hash_token(t_stem) and not re.search(r"_\d+$", t_stem):
+                master_ids[t_stem.casefold()] = (
+                    t.size[0] * t.size[1],
+                    tuple(r.id for r in t.rows),
+                )
+
         for t in local:
             check()
             layers, seen = [], set()
@@ -390,12 +522,28 @@ def catalog(root: Path, assets: list[Asset], tables: list[Table], names: Names, 
                             r.visible,
                         )
                     )
+            if len(layers) > 1:
+                body_layers = [l for l in layers if l.group == ("身体 / 服装",)]
+                if len(body_layers) > 1 and _is_solid_paper_layer(
+                    body_layers[0].asset, t.size, body_layers[0].asset.size
+                ):
+                    layers.remove(body_layers[0])
             if layers:
                 name = names.file(t.file)
+                sheet_stem = hash_token(name) or Path(name).stem
+                m_mip = re.fullmatch(r"(.+)_\d+", sheet_stem)
+                if m_mip and not hash_token(sheet_stem):
+                    base_info = master_ids.get(m_mip[1].casefold())
+                    if (
+                        base_info
+                        and t.size[0] * t.size[1] < base_info[0]
+                        and tuple(r.id for r in t.rows) == base_info[1]
+                    ):
+                        continue
                 sheets.append(
                     Sheet(
                         character,
-                        hash_token(name) or Path(name).stem,
+                        sheet_stem,
                         t.size,
                         layers,
                         t.file,
@@ -403,10 +551,18 @@ def catalog(root: Path, assets: list[Asset], tables: list[Table], names: Names, 
                 )
             else:
                 log("warn", f"{t.file.name[:24]}：坐标表未匹配到任何图像")
+        table_stems = {
+            Path(names.file(t.file)).stem.casefold()
+            for t in local
+            if not hash_token(names.file(t.file))
+        }
         for a in images:
             if a in used:
                 continue
             name = names.file(a.source)
+            m_part = LAYER_FILE.fullmatch(Path(name).stem)
+            if m_part and m_part[1].casefold() in table_stems:
+                continue
             name = hash_token(name) or name
             sheets.append(
                 Sheet(

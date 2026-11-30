@@ -506,7 +506,7 @@ class Workshop(QMainWindow):
         if (
             self.sheets
             and self.loaded_job
-            and self.loaded_job.mode not in ("circus", "g00", "bgi", "pna", "artemis")
+            and self.loaded_job.mode not in ("circus", "g00", "bgi", "pna", "artemis", "fvp")
         ):
             m.addSeparator()
             m.addAction("刷新名称映射", self.refresh_names)
@@ -603,6 +603,7 @@ class Workshop(QMainWindow):
             "bgi",
             "pna",
             "artemis",
+            "fvp",
             "static",
         ):
             self.import_job(self.prefs.job(source))
