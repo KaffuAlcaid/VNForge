@@ -55,6 +55,9 @@ Release 页面同时提供 **Pure（纯净版）** 与 **Full（完整版）** �
 | **BGI / Ethornell** | `data02*.arc`（`PackFile` / `BURIKO ARC20`） | 未压缩图片直读 | 开箱支持 | 支持立绘与事件 CG 归组；含 `CompressedBG` 编码的图像通过 `arc_unpacker` 解码并自动缓存（如枕社《向日葵教会》《樱之诗》等） |
 | **已解包目录与传统封包** | 图片文件夹、`.paz`、`.pak`、`.pck` | 图片文件夹直读 | 开箱支持 | 已解包 `PNG`/`BMP`/`WebP`/`TLG` 目录原生直读；传统封包通过 `arc_unpacker` 拆解 |
 
+> [!NOTE]
+> 部分游戏的人物服装可能会被错误归类到“姿态”中，正在想办法解决，请见谅。
+
 <details>
 <summary>从源码运行与本地打包说明</summary>
 
