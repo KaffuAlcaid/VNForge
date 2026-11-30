@@ -17,9 +17,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from . import ISSUES_URL, RELEASES_URL, REPO_URL, TOOLS_REPO_URL, __version__
 from .intake import Job, auto_workers
 from .media import cache_dir, data_root, folder_tag, project_data_dir, unpacked_dir
 from .toolkit import PACKAGES, default_tools_dir, probe_tool
+from .widgets import btn, icon
 
 
 class Preferences:
@@ -277,3 +279,107 @@ class SettingsDialog(QDialog):
         for key, edit in self.tool_inputs.items():
             self.prefs.set(f"tool_{key}", edit.text().strip())
         self.accept()
+
+
+class AboutDialog(QDialog):
+    def __init__(self, prefs: Preferences, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("关于 VNForge")
+        self.setMinimumWidth(460)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 20, 22, 18)
+        root.setSpacing(12)
+
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        emblem = QLabel()
+        emblem.setPixmap(icon("layers", "#818CF8", 34).pixmap(34, 34))
+        header.addWidget(emblem, 0, Qt.AlignmentFlag.AlignTop)
+
+        head_text = QVBoxLayout()
+        head_text.setSpacing(4)
+        title_line = QHBoxLayout()
+        title_line.setSpacing(8)
+        name_lbl = QLabel("VNForge")
+        name_lbl.setObjectName("brand")
+        ver_badge = QLabel(f"v{__version__}")
+        ver_badge.setObjectName("badge")
+
+        has_yua = bool(prefs.resolve_tool("dynamic_kirikiri"))
+        has_arc = bool(prefs.resolve_tool("static_cli"))
+        if has_yua and has_arc:
+            ed_text, ed_state = "Full 完整版", "ok"
+        elif has_yua or has_arc:
+            ed_text, ed_state = "已加载部分扩展", "ok"
+        else:
+            ed_text, ed_state = "Pure 纯净版", ""
+        ed_badge = QLabel(ed_text)
+        ed_badge.setObjectName("badge")
+        if ed_state:
+            ed_badge.setProperty("state", ed_state)
+
+        title_line.addWidget(name_lbl)
+        title_line.addWidget(ver_badge)
+        title_line.addWidget(ed_badge)
+        title_line.addStretch()
+        head_text.addLayout(title_line)
+
+        sub = QLabel("视觉小说立绘解包、部件拼装与事件 CG 差分导出工具")
+        sub.setObjectName("muted")
+        sub.setWordWrap(True)
+        head_text.addWidget(sub)
+        header.addLayout(head_text, 1)
+        root.addLayout(header)
+
+        info_card = QFrame()
+        info_card.setObjectName("card")
+        ic = QVBoxLayout(info_card)
+        ic.setContentsMargins(14, 12, 14, 12)
+        ic.setSpacing(6)
+
+        for key_label, val_text in (
+            ("作者", "KaffuAlcaid"),
+            ("开源协议", "GNU General Public License v3.0 (GPL-3.0)"),
+            (
+                "扩展组件",
+                f"YuaExtract ({'已就绪' if has_yua else '未安装'}) / arc_unpacker ({'已就绪' if has_arc else '未安装'})",
+            ),
+            ("上游致谢", "YukiRinne/YuaExtract (AGPL-3.0)、vn-tools/arc_unpacker (GPL-3.0)"),
+        ):
+            row = QHBoxLayout()
+            k_lbl = QLabel(key_label)
+            k_lbl.setObjectName("muted")
+            k_lbl.setFixedWidth(72)
+            v_lbl = QLabel(val_text)
+            v_lbl.setWordWrap(True)
+            row.addWidget(k_lbl, 0, Qt.AlignmentFlag.AlignTop)
+            row.addWidget(v_lbl, 1)
+            ic.addLayout(row)
+        root.addWidget(info_card)
+
+        links_row = QHBoxLayout()
+        links_row.setSpacing(8)
+        links_row.addWidget(
+            btn("GitHub 仓库", lambda: self._open(REPO_URL), "link", "secondary")
+        )
+        links_row.addWidget(
+            btn("扩展组件仓库", lambda: self._open(TOOLS_REPO_URL), "link", "quiet")
+        )
+        links_row.addWidget(
+            btn("版本发布", lambda: self._open(RELEASES_URL), "link", "quiet")
+        )
+        links_row.addWidget(
+            btn("问题反馈", lambda: self._open(ISSUES_URL), "link", "quiet")
+        )
+        links_row.addStretch()
+        root.addLayout(links_row)
+
+        foot_row = QHBoxLayout()
+        foot_row.addStretch()
+        close_btn = btn("关闭", self.accept, kind="primary")
+        foot_row.addWidget(close_btn)
+        root.addLayout(foot_row)
+
+    @staticmethod
+    def _open(url: str) -> None:
+        QDesktopServices.openUrl(QUrl(url))

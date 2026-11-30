@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0; leave empty for artifact-only test build)"
+        required: false
+        default: ""
+      tools_tag:
+        description: "Specific VNForge-tools release tag (leave empty for latest)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish GitHub Release (requires tag above)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Build Pure & Full Editions (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy Pillow PySide6 pyinstaller
+
+      - name: Fetch and SHA-256-verify VNForge-tools bundle
+        shell: pwsh
+        run: |
+          $argsList = @("-B", "scripts/fetch_tools.py", "--dest", "build_tools")
+          if ("${{ inputs.tools_tag }}" -ne "") {
+            $argsList += @("--tag", "${{ inputs.tools_tag }}")
+          }
+          python @argsList
+
+      - name: Package Pure and Full portable editions (versionless zip names)
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $tag = "${{ inputs.tag }}"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          $buildArgs = @("-B", "scripts/build_dist.py", "--edition", "both", "--tools-dir", "build_tools", "--out-dir", "dist")
+          if ($tag -ne "") {
+            $buildArgs += @("--version", $tag)
+          }
+          python @buildArgs
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VNForge-windows-x64
+          path: |
+            dist/VNForge-Pure.zip
+            dist/VNForge-Full.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release && inputs.tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "VNForge ${{ steps.meta.outputs.tag }}"
+          generate_release_notes: true
+          body: |
+            ### 版本说明（${{ steps.meta.outputs.tag }}）
+            - **VNForge-Pure.zip（纯净版）**：仅含纯 Python 主程序与内置解析器，**不含任何第三方 `.exe` / `.dll`**，零杀软误报；原生直读未加密 `.xp3`、`TLG`、`.g00`、AdvHD `.arc`/`.pna`、Artemis `.pfs`、Circus 及已解包图层目录。
+            - **VNForge-Full.zip（完整版）**：在纯净版基础上内置 `tools/` 扩展解包组件（`YuaExtract` + `arc_unpacker`），解压即用、完全离线，额外支持加密 32 位 KiriKiri 动态解包与 BGI `CompressedBG` 等特殊封包。
+
+            > **杀毒软件误报提示**：Full 版内置的 `YuaExtract` 通过进程注入（Microsoft Detours）读取加密 KiriKiri 游戏的内存解密流，Windows Defender 等杀软常将其中的 `YuaExtract.exe` 或 `Cxdec*.dll` 误判隔离，导致动态解包失败。使用 Full 版前建议将解压目录（或 `tools/` 文件夹）加入杀软白名单/排除项；若无需解包加密 KiriKiri 游戏，直接下载 **VNForge-Pure.zip（纯净版）** 即可。第三方二进制来源与 SHA-256 清单见 [VNForge-tools](https://github.com/KaffuAlcaid/VNForge-tools)。
+          files: |
+            dist/VNForge-Pure.zip
+            dist/VNForge-Full.zip
+            dist/SHA256SUMS.txt

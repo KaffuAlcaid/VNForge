@@ -35,7 +35,7 @@ from .discovery import discover
 from .export import batch, compose, filename, png, psd
 from .intake import run
 from .media import Cancelled, check
-from .options import Preferences, SettingsDialog
+from .options import AboutDialog, Preferences, SettingsDialog
 from .plugins.dynamic_kirikiri import HANDOFF_READY
 from .portraits import face_preview
 from .widgets import (
@@ -187,6 +187,7 @@ class Workshop(QMainWindow):
         self.open_btn = btn("打开", self.open_menu, "open", "quiet")
         head.addWidget(self.open_btn)
         head.addWidget(tool("settings", "设置", self.settings))
+        head.addWidget(tool("info", "关于", self.about))
         head.addSpacing(6)
         head.addWidget(tool("minus", "最小化", self.showMinimized))
         head.addWidget(tool("window", "最大化 / 还原", self.maximize_toggle))
@@ -481,6 +482,9 @@ class Workshop(QMainWindow):
         if SettingsDialog(self.prefs, self).exec():
             if self.confirm.isVisible() and self.source and self.source.kind == "dynamic":
                 self._refresh_dynamic_tool_badge()
+
+    def about(self) -> None:
+        AboutDialog(self.prefs, self).exec()
 
     def _refresh_dynamic_tool_badge(self) -> None:
         exe = self.prefs.resolve_tool("dynamic_kirikiri")

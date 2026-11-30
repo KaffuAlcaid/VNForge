@@ -71,6 +71,8 @@ PATHS = {
     "archive": '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M3 5V3h18v2M9 10h6"/>',
     "bolt": '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',
     "check": '<path d="m4 12 5 5L20 6"/>',
+    "info": '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4m0-4h.01"/>',
+    "link": '<path d="M14 4h6v6m0-6L10 14M18 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h6"/>',
 }
 
 

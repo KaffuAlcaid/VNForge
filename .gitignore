@@ -19,6 +19,7 @@ wheels/
 
 # External native binaries (merged only when packaging portable .zip)
 /tools/
+/build_tools/
 *.exe
 *.dll
 
