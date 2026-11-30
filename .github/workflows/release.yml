@@ -85,13 +85,8 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "VNForge ${{ steps.meta.outputs.tag }}"
-          generate_release_notes: true
-          body: |
-            ### 版本说明（${{ steps.meta.outputs.tag }}）
-            - **VNForge-Pure.zip（纯净版）**：仅含纯 Python 主程序与内置解析器，**不含任何第三方 `.exe` / `.dll`**，零杀软误报；原生直读未加密 `.xp3`、`TLG`、`.g00`、AdvHD `.arc`/`.pna`、Artemis `.pfs`、Circus 及已解包图层目录。
-            - **VNForge-Full.zip（完整版）**：在纯净版基础上内置 `tools/` 扩展解包组件（`YuaExtract` + `arc_unpacker`），解压即用、完全离线，额外支持加密 32 位 KiriKiri 动态解包与 BGI `CompressedBG` 等特殊封包。
-
-            > **杀毒软件误报提示**：Full 版内置的 `YuaExtract` 通过进程注入（Microsoft Detours）读取加密 KiriKiri 游戏的内存解密流，Windows Defender 等杀软常将其中的 `YuaExtract.exe` 或 `Cxdec*.dll` 误判隔离，导致动态解包失败。使用 Full 版前建议将解压目录（或 `tools/` 文件夹）加入杀软白名单/排除项；若无需解包加密 KiriKiri 游戏，直接下载 **VNForge-Pure.zip（纯净版）** 即可。第三方二进制来源与 SHA-256 清单见 [VNForge-tools](https://github.com/KaffuAlcaid/VNForge-tools)。
+          generate_release_notes: false
+          body: ""
           files: |
             dist/VNForge-Pure.zip
             dist/VNForge-Full.zip
