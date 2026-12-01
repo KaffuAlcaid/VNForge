@@ -401,6 +401,14 @@ class Layer:
     rank: int
     match: str
     visible: bool = True
+    replace: bool = False
+
+
+@dataclass(frozen=True)
+class VariantEntry:
+    outfit: str
+    scale: str
+    sheet: Sheet
 
 
 @dataclass
@@ -410,6 +418,7 @@ class Sheet:
     size: tuple[int, int]
     layers: list[Layer]  # bottom to top, stable within a candidate set
     source: Path | None = None
+    variants: tuple[VariantEntry, ...] = ()
 
     def defaults(self) -> list[int]:
         out, used = [], set()

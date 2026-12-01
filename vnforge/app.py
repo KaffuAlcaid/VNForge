@@ -61,6 +61,9 @@ from .widgets import (
 
 FACE_GROUP_RE = re.compile(r"表情|眉|目|口|頬|顔|face|eye|mouth|brow|cheek|emo", re.I)
 OUTFIT_GROUP_RE = re.compile(r"服装|身体|造型|服|body|outfit|costume|cloth", re.I)
+VIRTUAL_OUTFIT_GROUP = ("__variant_outfit__",)
+VIRTUAL_SCALE_GROUP = ("__variant_scale__",)
+PREFERRED_OUTFITS = ("私服", "夏私服", "冬私服", "制服", "夏制服", "冬制服")
 
 
 def rgba(im) -> QImage:
@@ -74,6 +77,10 @@ def opaque_name(s: str) -> bool:
 
 
 def group_name(group: tuple[str, ...]) -> str:
+    if group == VIRTUAL_OUTFIT_GROUP:
+        return "服装"
+    if group == VIRTUAL_SCALE_GROUP:
+        return "尺寸"
     return "服装" if group == ("身体 / 服装",) else group[-1]
 
 
@@ -122,13 +129,18 @@ class Workshop(QMainWindow):
         self.asset_mode = "sprite"
         self.action = ""
         self.sheets = []
+        self.pose_sheet = None
         self.sheet = None
+        self.cur_outfit = ""
+        self.cur_scale = ""
+        self.last_expr_offset = 0
         self.queue = []
         self.checked: set[int] = set()
         self.by_role: dict[str, list[int]] = {}
         self.titles: dict[str, str] = {}
         self.role_items: dict[str, QListWidgetItem] = {}
         self.tile_items: dict[int, QListWidgetItem] = {}
+        self.variant_tiles: dict[str, tuple[object, QListWidgetItem]] = {}
         self.groups: dict[tuple[str, ...], list[int]] = {}
         self.active_group: tuple[str, ...] = ()
         self.generation = 0
@@ -506,7 +518,19 @@ class Workshop(QMainWindow):
         if (
             self.sheets
             and self.loaded_job
-            and self.loaded_job.mode not in ("circus", "g00", "bgi", "pna", "artemis", "fvp")
+            and self.loaded_job.mode
+            not in (
+                "circus",
+                "g00",
+                "bgi",
+                "pna",
+                "artemis",
+                "fvp",
+                "escude",
+                "npa",
+                "hypack",
+                "pgd",
+            )
         ):
             m.addSeparator()
             m.addAction("刷新名称映射", self.refresh_names)
@@ -604,6 +628,10 @@ class Workshop(QMainWindow):
             "pna",
             "artemis",
             "fvp",
+            "escude",
+            "npa",
+            "hypack",
+            "pgd",
             "static",
         ):
             self.import_job(self.prefs.job(source))
@@ -824,10 +852,19 @@ class Workshop(QMainWindow):
         elif action == "导入图层":
             self.loaded_job = self.job
             self.populate(result)
-            self.message(
-                f"已加载 {len(self.by_role)} 个角色，共 {len(result)} 个画布",
-                "success",
+            total_canvases = sum(
+                len(s.variants) if getattr(s, "variants", ()) else 1 for s in result
             )
+            if total_canvases > len(result):
+                self.message(
+                    f"已加载 {len(self.by_role)} 个角色，{len(result)} 个姿态（共 {total_canvases} 个画布）",
+                    "success",
+                )
+            else:
+                self.message(
+                    f"已加载 {len(self.by_role)} 个角色，共 {len(result)} 个画布",
+                    "success",
+                )
         elif action == "更新名称映射":
             source = self.sheet.source if self.sheet else None
             selected = (
@@ -857,7 +894,10 @@ class Workshop(QMainWindow):
         self.epoch += 1
         epoch = self.epoch
         self.sheets = sheets
+        self.pose_sheet = None
         self.sheet = None
+        self.cur_outfit = ""
+        self.cur_scale = ""
         self.by_role = defaultdict(list)
         self.titles = {}
         self.role_items = {}
@@ -953,7 +993,11 @@ class Workshop(QMainWindow):
             matches = any(
                 needle
                 in (
-                    self.sheets[k].name + " " + self.pose_title(self.sheets[k], n)
+                    self.sheets[k].name
+                    + " "
+                    + self.pose_title(self.sheets[k], n)
+                    + " "
+                    + " ".join(v.outfit for v in getattr(self.sheets[k], "variants", ()))
                 ).casefold()
                 for n, k in enumerate(self.by_role[key])
             )
@@ -983,41 +1027,201 @@ class Workshop(QMainWindow):
         self.poses.setCurrentIndex(0)
         self.pose_changed(0)
 
-    def pose_changed(self, index: int) -> None:
-        if index < 0 or self.poses.currentData() is None:
-            return
-        self.sheet = self.sheets[self.poses.currentData()]
-        self.checked = set(self.sheet.defaults())
+    def _resolve_variant(self, pose_s, outfit: str, scale: str):
+        variants = pose_s.variants
+        for v in variants:
+            if v.outfit == outfit and v.scale == scale:
+                return v
+        for v in variants:
+            if v.outfit == outfit:
+                return v
+        for v in variants:
+            if v.scale == scale:
+                return v
+        return variants[0]
+
+    def _default_variant(self, pose_s):
+        outfits = list(dict.fromkeys(v.outfit for v in pose_s.variants))
+        pref_out = next((o for o in PREFERRED_OUTFITS if o in outfits), outfits[0])
+        cands = [v for v in pose_s.variants if v.outfit == pref_out]
+        return next(
+            (v for v in cands if v.scale == "标准"),
+            next((v for v in cands if v.scale == "L"), cands[0]),
+        )
+
+    @staticmethod
+    def _vthumb_key(vs) -> Path:
+        if vs.source is not None:
+            return vs.source.parent / f"__vthumb__{vs.source.name}"
+        return Path(f"__vthumb__{id(vs)}")
+
+    def _sync_sheet_tabs(self, preferred_group: tuple[str, ...] | None = None) -> None:
         grouped = defaultdict(list)
         for i, l in enumerate(self.sheet.layers):
             grouped[l.group].append(i)
         self.groups = dict(grouped)
 
+        tab_groups: list[tuple[str, ...]] = []
+        has_variants = bool(self.pose_sheet and getattr(self.pose_sheet, "variants", ()))
+        if has_variants:
+            outfits = list(dict.fromkeys(v.outfit for v in self.pose_sheet.variants))
+            scales = list(dict.fromkeys(v.scale for v in self.pose_sheet.variants))
+            if len(outfits) > 1 or (outfits and outfits[0] != "默认"):
+                tab_groups.append(VIRTUAL_OUTFIT_GROUP)
+            if len(scales) > 1:
+                tab_groups.append(VIRTUAL_SCALE_GROUP)
+            for g in self.groups:
+                if g == ("底图",):
+                    continue
+                tab_groups.append(g)
+        else:
+            tab_groups = list(self.groups.keys())
+
         self.tabs.blockSignals(True)
         while self.tabs.count():
             self.tabs.removeTab(0)
         chosen = 0
-        for n, (group, _) in enumerate(self.groups.items()):
+        found_expr = False
+        for n, group in enumerate(tab_groups):
             self.tabs.addTab(group_name(group))
             self.tabs.setTabData(n, group)
-            self.tabs.setTabToolTip(n, " / ".join(group))
-            if chosen == 0 and is_expression_group(group):
+            self.tabs.setTabToolTip(n, group_name(group) if group in (VIRTUAL_OUTFIT_GROUP, VIRTUAL_SCALE_GROUP) else " / ".join(group))
+            if preferred_group is None and not found_expr and is_expression_group(group):
                 chosen = n
-        self.tabs.setCurrentIndex(chosen)
+                found_expr = True
+        if preferred_group is not None and preferred_group in tab_groups:
+            chosen = tab_groups.index(preferred_group)
+        if self.tabs.count():
+            self.tabs.setCurrentIndex(chosen)
         self.tabs.blockSignals(False)
 
-        self.parts_count.setText(f"{len(self.sheet.layers)} 个部件")
+        if has_variants:
+            n_out = len(dict.fromkeys(v.outfit for v in self.pose_sheet.variants))
+            expr_cnt = sum(len(ids) for g, ids in self.groups.items() if is_expression_group(g))
+            self.parts_count.setText(
+                f"{n_out} 服装 / {expr_cnt} 表情" if expr_cnt else f"{n_out} 套服装"
+            )
+        else:
+            self.parts_count.setText(f"{len(self.sheet.layers)} 个部件")
+
+        self.group_changed(chosen if self.tabs.count() else -1)
+
+    def _switch_variant(self, new_outfit: str, new_scale: str) -> None:
+        if not self.pose_sheet or not self.pose_sheet.variants:
+            return
+        old_expr_ids = [
+            i for i, l in enumerate(self.sheet.layers) if is_expression_group(l.group)
+        ]
+        selected_expr = [i for i in old_expr_ids if i in self.checked]
+        expr_enabled = True
+        if old_expr_ids:
+            if selected_expr:
+                self.last_expr_offset = old_expr_ids.index(selected_expr[0])
+            else:
+                expr_enabled = False
+
+        vent = self._resolve_variant(self.pose_sheet, new_outfit, new_scale)
+        self.cur_outfit = vent.outfit
+        self.cur_scale = vent.scale
+        self.sheet = vent.sheet
+
+        base_checked = {
+            i
+            for i in self.sheet.defaults()
+            if not is_expression_group(self.sheet.layers[i].group)
+        }
+        new_expr_ids = [
+            i for i, l in enumerate(self.sheet.layers) if is_expression_group(l.group)
+        ]
+        if new_expr_ids and expr_enabled:
+            pick = (
+                new_expr_ids[self.last_expr_offset]
+                if self.last_expr_offset < len(new_expr_ids)
+                else new_expr_ids[0]
+            )
+            base_checked.add(pick)
+        self.checked = base_checked
         self.face_cache = {}
         self.need_fit = True
-        self.group_changed(chosen)
+        self._sync_sheet_tabs(preferred_group=self.active_group)
+        self.set_buttons()
+
+    def pose_changed(self, index: int) -> None:
+        if index < 0 or self.poses.currentData() is None:
+            return
+        self.pose_sheet = self.sheets[self.poses.currentData()]
+        self.last_expr_offset = 0
+        if getattr(self.pose_sheet, "variants", ()):
+            vent = self._default_variant(self.pose_sheet)
+            self.cur_outfit = vent.outfit
+            self.cur_scale = vent.scale
+            self.sheet = vent.sheet
+        else:
+            self.cur_outfit = ""
+            self.cur_scale = ""
+            self.sheet = self.pose_sheet
+        self.checked = set(self.sheet.defaults())
+        self.face_cache = {}
+        self.need_fit = True
+        self._sync_sheet_tabs(preferred_group=None)
         self.set_buttons()
 
     def group_changed(self, index: int) -> None:
         self.grid.clear()
         self.tile_items = {}
+        self.variant_tiles = {}
         if index < 0 or not self.sheet:
             return
         self.active_group = tuple(self.tabs.tabData(index))
+
+        if self.active_group == VIRTUAL_OUTFIT_GROUP and self.pose_sheet:
+            self.grid.configure_mode(expression_mode=False, hide_labels=False)
+            outfits = list(dict.fromkeys(v.outfit for v in self.pose_sheet.variants))
+            for out_name in outfits:
+                vent = self._resolve_variant(self.pose_sheet, out_name, self.cur_scale)
+                item = QListWidgetItem(out_name)
+                item.setData(DATA, ("outfit", out_name))
+                item.setData(ROLE_CHECKED, out_name == self.cur_outfit)
+                item.setData(ROLE_HIDE_LABEL, False)
+                expr_n = sum(1 for l in vent.sheet.layers if is_expression_group(l.group))
+                item.setToolTip(
+                    f"服装：{out_name}\n尺寸：{vent.scale}（{vent.sheet.size[0]}×{vent.sheet.size[1]}）\n表情：{expr_n} 项"
+                )
+                tkey = self._vthumb_key(vent.sheet)
+                if tkey in self.thumb_cache:
+                    item.setIcon(self.thumb_cache[tkey])
+                self.grid.addItem(item)
+                self.variant_tiles[out_name] = (vent, item)
+            self.schedule()
+            return
+
+        if self.active_group == VIRTUAL_SCALE_GROUP and self.pose_sheet:
+            self.grid.configure_mode(expression_mode=False, hide_labels=False)
+            scale_entries = [
+                v for v in self.pose_sheet.variants if v.outfit == self.cur_outfit
+            ]
+            if not scale_entries:
+                seen_sc = set()
+                for v in self.pose_sheet.variants:
+                    if v.scale not in seen_sc:
+                        seen_sc.add(v.scale)
+                        scale_entries.append(v)
+            for vent in scale_entries:
+                w, h = vent.sheet.size
+                lbl = f"{vent.scale} ({w}×{h})"
+                item = QListWidgetItem(lbl)
+                item.setData(DATA, ("scale", vent.scale))
+                item.setData(ROLE_CHECKED, vent.scale == self.cur_scale)
+                item.setData(ROLE_HIDE_LABEL, False)
+                item.setToolTip(f"尺寸档位：{vent.scale}\n当前服装：{vent.outfit}\n画布分辨率：{w}×{h}")
+                tkey = self._vthumb_key(vent.sheet)
+                if tkey in self.thumb_cache:
+                    item.setIcon(self.thumb_cache[tkey])
+                self.grid.addItem(item)
+                self.variant_tiles[vent.scale] = (vent, item)
+            self.schedule()
+            return
+
         ids = self.groups[self.active_group]
         expr_mode = is_expression_group(self.active_group)
         all_hashed = all(opaque_name(self.sheet.layers[i].name) for i in ids)
@@ -1050,7 +1254,16 @@ class Workshop(QMainWindow):
     def toggle_tile(self, it: QListWidgetItem | None) -> None:
         if it is None:
             return
-        i = it.data(DATA)
+        raw = it.data(DATA)
+        if isinstance(raw, tuple) and len(raw) == 2 and raw[0] in ("outfit", "scale"):
+            kind, val = raw
+            target_out = val if kind == "outfit" else self.cur_outfit
+            target_sc = val if kind == "scale" else self.cur_scale
+            if (target_out, target_sc) != (self.cur_outfit, self.cur_scale):
+                self._switch_variant(target_out, target_sc)
+            return
+
+        i = raw
         if i in self.checked:
             self.checked.remove(i)
         else:
@@ -1059,6 +1272,8 @@ class Workshop(QMainWindow):
             ):
                 self.checked.difference_update(self.groups[self.active_group])
             self.checked.add(i)
+            if is_expression_group(self.active_group):
+                self.last_expr_offset = self.groups[self.active_group].index(i)
         for j, item in self.tile_items.items():
             item.setData(ROLE_CHECKED, j in self.checked)
         self.grid.viewport().update()
@@ -1079,19 +1294,40 @@ class Workshop(QMainWindow):
         token = Event()
         self.preview_stop = token
         ids = self.selected()
-        face = is_expression_group(self.active_group)
-        fixed = tuple(sorted(self.checked - set(self.groups[self.active_group])))
-        self.proof_keys = {
-            i: (fixed, i) if face else s.layers[i].asset.thumb for i in self.tile_items
-        }
+        is_virtual = self.active_group in (VIRTUAL_OUTFIT_GROUP, VIRTUAL_SCALE_GROUP)
+        face = False if is_virtual else is_expression_group(self.active_group)
+        fixed = (
+            ()
+            if is_virtual
+            else tuple(sorted(self.checked - set(self.groups.get(self.active_group, ()))))
+        )
+        if is_virtual:
+            self.proof_keys = {
+                val: self._vthumb_key(vent.sheet)
+                for val, (vent, _it) in self.variant_tiles.items()
+            }
+            missing_variants = [
+                (vent, key)
+                for val, (vent, _it) in self.variant_tiles.items()
+                if (key := self._vthumb_key(vent.sheet)) not in self.thumb_cache
+            ]
+            missing = []
+        else:
+            self.proof_keys = {
+                i: (fixed, i) if face else s.layers[i].asset.thumb
+                for i in self.tile_items
+            }
+            missing_variants = []
+            missing = [
+                (i, key)
+                for i, key in self.proof_keys.items()
+                if key not in (self.face_cache if face else self.thumb_cache)
+            ]
         frame_subject = self.need_fit
-        missing = [
-            (i, key)
-            for i, key in self.proof_keys.items()
-            if key not in (self.face_cache if face else self.thumb_cache)
-        ]
 
         def work():
+            from PIL import Image
+
             try:
                 thumbs = {}
                 tiles = {}
@@ -1102,6 +1338,17 @@ class Workshop(QMainWindow):
                 )
                 check(token)
                 self.bus.preview.emit(gen, im, {}, "")
+                for vent, key in missing_variants:
+                    check(token)
+                    vim = compose(vent.sheet, vent.sheet.defaults(), token)
+                    vbox = vim.getchannel("A").getbbox()
+                    if vbox and vbox != (0, 0, *vim.size):
+                        vim = vim.crop(vbox)
+                    vim.thumbnail((224, 224), Image.Resampling.LANCZOS)
+                    thumbs[key] = rgba(vim)
+                    if len(thumbs) == 6:
+                        self.bus.preview.emit(gen, None, thumbs, "")
+                        thumbs = {}
                 for i, key in missing:
                     check(token)
                     if face:
@@ -1145,6 +1392,21 @@ class Workshop(QMainWindow):
             )
             if ico:
                 it.setIcon(ico)
+        for val, (_vent, it) in self.variant_tiles.items():
+            key = self.proof_keys.get(val)
+            if key is not None and key in self.thumb_cache:
+                it.setIcon(self.thumb_cache[key])
+
+    def _current_pose_export_stem(self) -> str:
+        base = self.poses.currentText()
+        if self.pose_sheet and getattr(self.pose_sheet, "variants", ()):
+            parts = [base]
+            if self.cur_outfit and self.cur_outfit != "默认":
+                parts.append(self.cur_outfit)
+            if self.cur_scale and self.cur_scale != "标准":
+                parts.append(self.cur_scale)
+            return "-".join(parts)
+        return base
 
     def save_one(self, layered: bool) -> None:
         s = self.sheet
@@ -1155,7 +1417,7 @@ class Workshop(QMainWindow):
         if not ids and not layered:
             self.message("请先勾选要导出的图层", "warn")
             return
-        name = filename(self.titles[s.character] + "-" + self.poses.currentText())
+        name = filename(self.titles[s.character] + "-" + self._current_pose_export_stem())
         dst = QFileDialog.getSaveFileName(
             self, "导出图像", name + "." + ext, f"{ext.upper()} (*.{ext})"
         )[0]
@@ -1184,17 +1446,57 @@ class Workshop(QMainWindow):
         self.set_buttons()
         self.message(f"已加入 {added} 项（队列共 {len(self.queue)} 项）", "success")
 
+    @staticmethod
+    def _sheet_ids_for_expr_offset(vs, expr_offset: int | None) -> tuple[int, ...]:
+        base = {
+            i
+            for i in vs.defaults()
+            if not is_expression_group(vs.layers[i].group)
+        }
+        e_ids = [i for i, l in enumerate(vs.layers) if is_expression_group(l.group)]
+        if e_ids and expr_offset is not None:
+            base.add(e_ids[expr_offset] if expr_offset < len(e_ids) else e_ids[0])
+        return tuple(sorted(base))
+
     def add_queue(self, variants: bool) -> None:
         s = self.sheet
         if not s:
             return
+        role_title = self.titles[s.character]
+        pose_base = self.poses.currentText()
+
+        if variants and self.pose_sheet and getattr(self.pose_sheet, "variants", ()):
+            cur_expr_ids = [
+                i for i, l in enumerate(s.layers) if is_expression_group(l.group)
+            ]
+            sel_expr = [i for i in cur_expr_ids if i in self.checked]
+            expr_off = (
+                cur_expr_ids.index(sel_expr[0])
+                if sel_expr
+                else (None if cur_expr_ids else self.last_expr_offset)
+            )
+            if self.active_group == VIRTUAL_OUTFIT_GROUP:
+                entries = []
+                for out_name in dict.fromkeys(v.outfit for v in self.pose_sheet.variants):
+                    vent = self._resolve_variant(self.pose_sheet, out_name, self.cur_scale)
+                    ids = self._sheet_ids_for_expr_offset(vent.sheet, expr_off)
+                    entries.append((vent.sheet, ids, f"{role_title} / {vent.sheet.name}"))
+                self._append_entries(entries)
+                return
+            if self.active_group == VIRTUAL_SCALE_GROUP:
+                entries = []
+                for vent, _it in self.variant_tiles.values():
+                    ids = self._sheet_ids_for_expr_offset(vent.sheet, expr_off)
+                    entries.append((vent.sheet, ids, f"{role_title} / {vent.sheet.name}"))
+                self._append_entries(entries)
+                return
+
         current = self.selected()
         items = [current]
-        if variants:
+        if variants and self.active_group in self.groups:
             fixed = self.checked - set(self.groups[self.active_group])
             items = [tuple(sorted(fixed | {i})) for i in self.groups[self.active_group]]
-        role_title = self.titles[s.character]
-        pose_text = self.poses.currentText()
+        pose_text = self._current_pose_export_stem()
         self._append_entries(
             [(s, ids, f"{role_title} / {pose_text}") for ids in items if ids]
         )
@@ -1207,8 +1509,56 @@ class Workshop(QMainWindow):
         outfit_plan = []
         full_plan = []
 
+        target_scale = (
+            self.cur_scale
+            if (self.pose_sheet and self.pose_sheet.character == role_key and self.cur_scale)
+            else "标准"
+        )
+
         for pose_idx, sheet_idx in enumerate(pose_indices):
-            s = self.sheets[sheet_idx]
+            pose_s = self.sheets[sheet_idx]
+            if getattr(pose_s, "variants", ()):
+                outfits = list(dict.fromkeys(v.outfit for v in pose_s.variants))
+                def_var = self._resolve_variant(
+                    pose_s,
+                    self._default_variant(pose_s).outfit,
+                    target_scale,
+                )
+                def_s = def_var.sheet
+                def_base = tuple(sorted(def_s.defaults()))
+                defaults_plan.append((def_s, def_base, f"{role_title} / {def_s.name}"))
+
+                def_expr_ids = [
+                    i for i, l in enumerate(def_s.layers) if is_expression_group(l.group)
+                ]
+                if len(def_expr_ids) > 1:
+                    fixed_e = set(def_base) - set(def_expr_ids)
+                    for ei in def_expr_ids:
+                        expr_plan.append(
+                            (def_s, tuple(sorted(fixed_e | {ei})), f"{role_title} / {def_s.name}")
+                        )
+                else:
+                    expr_plan.append((def_s, def_base, f"{role_title} / {def_s.name}"))
+
+                for out_name in outfits:
+                    ov = self._resolve_variant(pose_s, out_name, target_scale)
+                    osheet = ov.sheet
+                    obase = tuple(sorted(osheet.defaults()))
+                    outfit_plan.append((osheet, obase, f"{role_title} / {osheet.name}"))
+                    oe_ids = [
+                        i for i, l in enumerate(osheet.layers) if is_expression_group(l.group)
+                    ]
+                    if len(oe_ids) > 1:
+                        ofixed = set(obase) - set(oe_ids)
+                        for ei in oe_ids:
+                            full_plan.append(
+                                (osheet, tuple(sorted(ofixed | {ei})), f"{role_title} / {osheet.name}")
+                            )
+                    else:
+                        full_plan.append((osheet, obase, f"{role_title} / {osheet.name}"))
+                continue
+
+            s = pose_s
             pose_label = f"{role_title} / {self.pose_title(s, pose_idx)}"
             base = set(s.defaults())
             defaults_plan.append((s, tuple(sorted(base)), pose_label))

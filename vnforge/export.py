@@ -28,7 +28,10 @@ def compose(sheet, selected, stop, trim=False):
                         [round(a * l.opacity / 255) for a in range(256)]
                     )
                 )
-            out.alpha_composite(im, (l.x, l.y))
+            if getattr(l, "replace", False) and l.opacity == 255:
+                out.paste(im, (l.x, l.y))
+            else:
+                out.alpha_composite(im, (l.x, l.y))
     if trim:
         box = out.getchannel("A").getbbox()
         out = out.crop(box) if box else Image.new("RGBA", (1, 1))

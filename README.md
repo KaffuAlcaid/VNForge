@@ -17,7 +17,7 @@ Release 页面同时提供 **Pure（纯净版）** 与 **Full（完整版）** �
 
 | 版本 | 适用场景 | 包含内容 | 特点 |
 | --- | --- | --- | --- |
-| **Pure（纯净版）** | 处理已解包散件、标准封包及内置解析器可直读的游戏（如未加密 `.xp3`、`TLG`、`G00`、AdvHD、Favorite FVP、Artemis、Circus 等） | 100% 纯 Python 打包的桌面主程序，**不含任何第三方 `.exe` / `.dll`** | 体积更小、**彻底零杀软误报**、不依赖任何外部二进制组件 |
+| **Pure（纯净版）** | 处理已解包散件、标准封包及内置解析器可直读的游戏（如未加密 `.xp3`、`TLG`、`G00`、AdvHD、Favorite FVP、Escude、Softpal PGD、Nitroplus NPA、工画堂 HyPack、Artemis、Circus 等） | 100% 纯 Python 打包的桌面主程序，**不含任何第三方 `.exe` / `.dll`** | 体积更小、**彻底零杀软误报**、不依赖任何外部二进制组件 |
 | **Full（完整版）** | 需要一站式处理加密封包（如 KiriKiri Hxv4 动态解包、BGI `CompressedBG` 等特殊封包）的玩家 | 纯净版主程序 + 构建时打包进 `tools/` 的原生 Windows 解包组件 | **解压即用、完全离线**，覆盖动态拆包到立绘导出，运行期绝不联网 |
 
 > [!WARNING]
@@ -35,7 +35,7 @@ Release 页面同时提供 **Pure（纯净版）** 与 **Full（完整版）** �
 
 下载 **Pure（纯净版）** 后：
 
-1. **直接打开内置支持的游戏**：未加密 KiriKiri（`.xp3` / `TLG`）、Key 社等 `G00`、Favorite / FVP（`graph_bs.bin` / `graph_vis*.bin`）、WillPlus AdvHD（`Graphic.arc` / `Chip*.arc`）、Artemis（`.pfs`）、Circus 等引擎均由内置纯 Python 解析器直读，直接拖入游戏文件夹即可，无需任何额外组件。
+1. **直接打开内置支持的游戏**：未加密 KiriKiri（`.xp3` / `TLG`）、Key 社等 `G00`、Favorite / FVP（`graph_bs.bin` / `graph_vis*.bin`）、Escude（`st.bin` / `ev.bin`）、Softpal（`st.pac` / `ev.pac`）、Nitroplus 旧版 `NPA`（`cg.npa` / `cgex.npa`）、工画堂 `HyPack`（`EVCG.PAK` / `EVBG.PAK`）、WillPlus AdvHD（`Graphic.arc` / `Chip*.arc`）、Artemis（`.pfs`）、Circus 等引擎均由内置纯 Python 解析器直读，直接拖入游戏文件夹即可，无需任何额外组件。
 2. **配合其他拆包工具使用**：若你习惯自己用 GARbro 等工具预先拆包，直接将拆出来的图层文件夹（含 `PNG` / `TLG` / `BMP` / `WebP` 及坐标表）拖入 Pure 版窗口，即可正常自动对齐拼装与批量导出。
 3. **按需升级补装扩展组件**：后续若遇到加密 KiriKiri 封包或 BGI `CompressedBG` 图像，无需重下整个软件，任选一种方式即可：
    - **放入 `tools/` 目录自动识别**：前往 [VNForge-tools Releases](https://github.com/KaffuAlcaid/VNForge-tools/releases) 下载全量包 `VNForge-tools.zip`（或只下不含注入组件的 `arc_unpacker.zip`），解压到 `VNForge/tools/` 目录下（保持 `tools/YuaExtract/YuaExtract.exe` 或 `tools/arc_unpacker/arc_unpacker.exe` 结构），重启后即与 Full 版完全一致。
@@ -49,7 +49,11 @@ Release 页面同时提供 **Pure（纯净版）** 与 **Full（完整版）** �
 | **KiriKiri 2 / KiriKiri Z（加密）** | 带 Hxv4 / `.sig` 保护的 `.xp3` | 需补装 `YuaExtract` | 开箱支持 | 针对 32 位加密主程序动态解包并自动恢复哈希文件名 |
 | **RealLive / SiglusEngine** | `.g00` | 原生直读 | 原生直读 | 自动识别人物立绘与全屏事件 CG 并叠加局部表情差分（如 Key 社作品） |
 | **WillPlus AdvHD** | `Graphic.arc`、`Chip*.arc`（`.pna`） | 原生直读 | 原生直读 | 直读人物立绘与高清分层事件 CG，支持同框多角色各自独立切换表情 |
-| **Favorite / FVP** | `graph_bs.bin`、`graph_vis*.bin`（`hzc1` / `NVSG`） | 原生直读 | 原生直读 | 直读人物立绘、多帧表情与高清事件 CG（如《樱花，萌放。》《五彩斑斓的世界》系列） |
+| **Favorite / FVP** | `graph_bs.bin`、`graph_vis*.bin`、`graph_sd.bin`（`hzc1` / `NVSG`） | 原生直读 | 原生直读 | 直读人物立绘（支持服装、远近尺寸与多帧表情联动切换，自动合并重复别名）与高清事件 CG（如《樱花，萌放。》《五彩斑斓的世界》系列） |
+| **Escude** | `st.bin`、`ev.bin`（`ESC-ARC2` / `LSF`） | 原生直读 | 原生直读 | 直读高清分层立绘、腮红叠加与多人表情事件 CG（如《废村少女》系列） |
+| **Softpal / Hearts** | `st.pac`、`ev.pac`、`sd.pac`（`GE` / `PGD3`） | 原生直读 | 原生直读 | 直读 `GE` 底图并自动还原叠加 `PGD3` 局部表情与事件 CG 差分（如《夏色心跳日志》等） |
+| **工画堂 HyPack** | `EVCG.PAK`、`EVBG.PAK`（含 `EyeAnime` / `FeaAnime` / `0x0102`） | 原生直读 | 原生直读 | 自动对齐立绘眨眼与羽翼动态部件，原生解压 `EVBG.PAK` 事件 CG（如《交响乐之雨》爱藏版） |
+| **Nitroplus 旧版 NPA** | `cg.npa`、`cgex.npa` | 原生直读 | 原生直读 | 直读人物立绘变体与事件 CG，自动对比并保留 `cgex.npa` 异服版本（如旧 PC 版《命运石之门》） |
 | **Artemis Engine** | `.pfs` | 原生直读 | 原生直读 | 直读立绘与事件 CG 图层，自动关联角色名称 |
 | **Circus** | `CRXB`、`CRXG`、`CRXD` | 原生直读 | 原生直读 | 直读 `AdvData/GRP` 立绘部件与事件 CG 差分（如《初音岛》系列） |
 | **BGI / Ethornell** | `data02*.arc`（`PackFile` / `BURIKO ARC20`） | 未压缩图片直读 | 开箱支持 | 支持立绘与事件 CG 归组；含 `CompressedBG` 编码的图像通过 `arc_unpacker` 解码并自动缓存（如枕社《向日葵教会》《樱之诗》等） |

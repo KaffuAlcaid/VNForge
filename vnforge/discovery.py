@@ -13,7 +13,7 @@ from .plugins.dynamic_kirikiri import pe32
 
 XP3 = XP3_MAGIC
 RASTER = {"PNG", "JPEG", "BMP", "WEBP", "TLG0", "TLG5", "TLG6"}
-ARCHIVES = {".arc", ".pfs", ".paz", ".xp3", ".pak", ".pck", ".dat", ".zip"}
+ARCHIVES = {".arc", ".pfs", ".paz", ".xp3", ".pak", ".pac", ".npa", ".pck", ".dat", ".zip"}
 GENERIC_GAME_SUBDIRS = {
     "game",
     "games",
@@ -78,7 +78,7 @@ def gal_folder_name(root: Path) -> str:
         try:
             has_install_marker = any(
                 f.is_file()
-                and f.suffix.lower() in {".exe", ".xp3", ".pfs", ".arc", ".pak", ".bin"}
+                and f.suffix.lower() in {".exe", ".xp3", ".pfs", ".arc", ".pak", ".pac", ".npa", ".bin"}
                 for f in cur.iterdir()
             )
         except OSError:
@@ -350,7 +350,11 @@ def installation(
     other: list[Path] = []
     native: list[Path] = []
     bgi: list[Path] = []
+    escude_bins: list[Path] = []
     fvp_bins: list[Path] = []
+    npa_files: list[Path] = []
+    hypack_paks: list[Path] = []
+    softpal_pacs: list[Path] = []
     pna = []
     loose_g00: list[Path] = []
     if selected is None:
@@ -410,11 +414,34 @@ def installation(
 
                 if has_images(p, portraits=(asset_mode != "cg")):
                     bgi.append(p)
+            elif b[:8] == b"ESC-ARC2" and suffix == ".bin":
+                escude_bins.append(p)
             elif suffix == ".bin" and selected is None:
                 from .decoders.fvp import is_fvp_image_archive
 
                 if is_fvp_image_archive(p):
                     fvp_bins.append(p)
+            elif suffix == ".npa":
+                from .decoders.npa import is_npa_archive
+
+                if is_npa_archive(p):
+                    npa_files.append(p)
+                else:
+                    other.append(p)
+            elif b[:6] == b"HyPack" and suffix == ".pak":
+                from .decoders.hypack import is_hypack_archive
+
+                if is_hypack_archive(p):
+                    hypack_paks.append(p)
+                else:
+                    other.append(p)
+            elif b[:4] == b"PAC " and suffix == ".pac":
+                from .decoders.pgd import is_softpal_pac
+
+                if is_softpal_pac(p):
+                    softpal_pacs.append(p)
+                else:
+                    other.append(p)
             elif suffix in ARCHIVES - {".dat"}:
                 if asset_mode == "sprite" and (
                     (selected == p and suffix == ".arc")
@@ -468,6 +495,22 @@ def installation(
         return Source(
             "bgi", root, containers=tuple(bgi), selected_name=tag, asset_mode=asset_mode
         )
+    elif escude_bins and not archives:
+        from .decoders.escude import select_escude_containers
+
+        chosen_esc = (
+            (selected,)
+            if (selected is not None and selected in escude_bins)
+            else select_escude_containers(escude_bins, asset_mode)
+        )
+        if chosen_esc:
+            return Source(
+                "escude",
+                root,
+                containers=chosen_esc,
+                selected_name=tag,
+                asset_mode=asset_mode,
+            )
     elif fvp_bins and not archives:
         from .decoders.fvp import select_fvp_containers
 
@@ -478,6 +521,42 @@ def installation(
             selected_name=tag,
             asset_mode=asset_mode,
         )
+    elif npa_files and not archives:
+        from .decoders.npa import select_npa_containers
+
+        chosen_npa = select_npa_containers(npa_files, asset_mode)
+        if chosen_npa:
+            return Source(
+                "npa",
+                root,
+                containers=chosen_npa,
+                selected_name=tag,
+                asset_mode=asset_mode,
+            )
+    elif hypack_paks and not archives:
+        from .decoders.hypack import select_hypack_containers
+
+        chosen_hy = select_hypack_containers(hypack_paks, asset_mode)
+        if chosen_hy:
+            return Source(
+                "hypack",
+                root,
+                containers=chosen_hy,
+                selected_name=tag,
+                asset_mode=asset_mode,
+            )
+    elif softpal_pacs and not archives:
+        from .decoders.pgd import select_pac_containers
+
+        chosen_pac = select_pac_containers(softpal_pacs, asset_mode)
+        if chosen_pac:
+            return Source(
+                "pgd",
+                root,
+                containers=chosen_pac,
+                selected_name=tag,
+                asset_mode=asset_mode,
+            )
     elif loose_g00 and not archives:
         return Source(
             "g00",
@@ -617,6 +696,47 @@ def discover(path: str | Path, stop, asset_mode: str = "sprite") -> Source:
             if has_images(path, portraits=(asset_mode != "cg"), explicit=True):
                 return Source(
                     "bgi",
+                    path,
+                    containers=(path,),
+                    selected_name=tag,
+                    asset_mode=asset_mode,
+                )
+        if b[:8] == b"ESC-ARC2" and path.suffix.lower() == ".bin":
+            return Source(
+                "escude",
+                path,
+                containers=(path,),
+                selected_name=tag,
+                asset_mode=asset_mode,
+            )
+        if path.suffix.lower() == ".npa":
+            from .decoders.npa import is_npa_archive
+
+            if is_npa_archive(path):
+                return Source(
+                    "npa",
+                    path,
+                    containers=(path,),
+                    selected_name=tag,
+                    asset_mode=asset_mode,
+                )
+        if b[:6] == b"HyPack" and path.suffix.lower() == ".pak":
+            from .decoders.hypack import is_hypack_archive
+
+            if is_hypack_archive(path):
+                return Source(
+                    "hypack",
+                    path,
+                    containers=(path,),
+                    selected_name=tag,
+                    asset_mode=asset_mode,
+                )
+        if b[:4] == b"PAC " and path.suffix.lower() == ".pac":
+            from .decoders.pgd import is_softpal_pac
+
+            if is_softpal_pac(path):
+                return Source(
+                    "pgd",
                     path,
                     containers=(path,),
                     selected_name=tag,

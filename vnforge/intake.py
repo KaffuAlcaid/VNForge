@@ -155,6 +155,22 @@ def run(job: Job, stop, log, progress):
         from .decoders.fvp import library
 
         return library(job, stop, log, progress)
+    if job.mode == "escude":
+        from .decoders.escude import library
+
+        return library(job, stop, log, progress)
+    if job.mode == "npa":
+        from .decoders.npa import library
+
+        return library(job, stop, log, progress)
+    if job.mode == "hypack":
+        from .decoders.hypack import library
+
+        return library(job, stop, log, progress)
+    if job.mode == "pgd":
+        from .decoders.pgd import library
+
+        return library(job, stop, log, progress)
 
     allowed = intake(job, stop, log, progress)
     job.root = job.root.resolve()

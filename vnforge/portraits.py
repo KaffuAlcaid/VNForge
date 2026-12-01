@@ -53,5 +53,8 @@ def face_preview(sheet, target, fixed, stop, tiles):
                 )
             if i != target:
                 tiles[key] = chip
-        out.alpha_composite(chip, (dx, dy))
+        if getattr(l, "replace", False) and l.opacity == 255:
+            out.paste(chip, (dx, dy))
+        else:
+            out.alpha_composite(chip, (dx, dy))
     return out

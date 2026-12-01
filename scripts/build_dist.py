@@ -98,6 +98,10 @@ HIDDEN_IMPORTS = [
     "vnforge.decoders.advhd",
     "vnforge.decoders.bgi",
     "vnforge.decoders.fvp",
+    "vnforge.decoders.escude",
+    "vnforge.decoders.npa",
+    "vnforge.decoders.hypack",
+    "vnforge.decoders.pgd",
     "PySide6.QtSvg",
 ]
 
@@ -236,9 +240,9 @@ def copy_tools_into(tools_src: Path, tools_dst: Path) -> None:
             f"Tools directory not found: {tools_src}. Run 'python scripts/fetch_tools.py' first."
         )
     tools_dst.mkdir(parents=True, exist_ok=True)
-    skip = {".git", ".gitignore", ".gitattributes", "dist", "scripts", "__pycache__", "README.md", "tools.json"}
+    allowed = {"YuaExtract", "arc_unpacker", "THIRD_PARTY_NOTICES.txt"}
     for item in tools_src.iterdir():
-        if item.name in skip:
+        if item.name not in allowed:
             continue
         dst = tools_dst / item.name
         if item.is_dir():

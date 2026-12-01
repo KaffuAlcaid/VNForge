@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
+import hashlib
 from pathlib import Path
 import re
 from struct import unpack_from
@@ -13,13 +14,28 @@ import zlib
 import numpy as np
 from PIL import Image
 
-from ..catalog import Layer, Sheet
+from ..catalog import Layer, Sheet, VariantEntry
 from ..media import check, validate_size
 
 HZC1_MAGIC = b"hzc1"
 NVSG_MAGIC = b"NVSG"
 FACE_SUFFIXES = ("_表情", "_F", "_face")
 CG_SCENE_RE = re.compile(r"^(.+?_[a-z]{0,3}\d{2,4})(?:[a-z]\d*)?$", re.I)
+PREFERRED_OUTFITS = ("私服", "夏私服", "冬私服", "制服", "夏制服", "冬制服")
+SCALE_ORDER = {"标准": 0, "M": 1, "L": 2, "U": 3, "S": 4, "C": 5, "R": 6}
+POSE_PRIORITY = {
+    "基": 0,
+    "基２": 1,
+    "基３": 2,
+    "喜": 3,
+    "悲": 4,
+    "怒": 5,
+    "驚": 6,
+    "照": 7,
+    "幼少": 8,
+    "幼少２": 9,
+    "幼少基": 10,
+}
 UI_PATCH_PREFIXES = (
     "sys",
     "opt",
@@ -121,7 +137,7 @@ def select_fvp_containers(all_bins: list[Path], asset_mode: str) -> tuple[Path, 
         vis = [
             p
             for p in all_bins
-            if p.stem.lower().startswith(("graph_vis", "vis"))
+            if p.stem.lower().startswith(("graph_vis", "graph_sd", "vis"))
         ]
         if vis:
             return tuple([*vis, *patches])
@@ -132,8 +148,10 @@ def select_fvp_containers(all_bins: list[Path], asset_mode: str) -> tuple[Path, 
     bs = [
         p
         for p in all_bins
-        if p.stem.lower().startswith(("graph_bs", "graph_sd", "bs", "chr"))
+        if p.stem.lower().startswith(("graph_bs", "bs", "chr"))
     ]
+    if not bs:
+        bs = [p for p in all_bins if p.stem.lower().startswith("graph_sd")]
     if bs:
         return tuple([*bs, *patches])
     if "graph" in by_name:
@@ -141,7 +159,7 @@ def select_fvp_containers(all_bins: list[Path], asset_mode: str) -> tuple[Path, 
     return tuple(all_bins)
 
 
-@lru_cache(maxsize=10)
+@lru_cache(maxsize=12)
 def _decompress_nvsg(archive: Path, stamp: int, offset: int, length: int) -> tuple[int, int, int, int, bytes]:
     if archive.stat().st_mtime_ns != stamp:
         raise ValueError("资源封包已变化，请重新打开游戏")
@@ -157,6 +175,20 @@ def _decompress_nvsg(archive: Path, stamp: int, offset: int, length: int) -> tup
     hdr_len = unpack_from("<I", raw, 8)[0]
     pixel_bytes = zlib.decompress(raw[12 + hdr_len :])
     return fmt, w, h, frames, pixel_bytes
+
+
+def _slice_sha256(archive: Path, offset: int, length: int) -> str:
+    h = hashlib.sha256()
+    with archive.open("rb") as f:
+        f.seek(offset)
+        rem = length
+        while rem > 0:
+            chunk = f.read(min(262144, rem))
+            if not chunk:
+                break
+            h.update(chunk)
+            rem -= len(chunk)
+    return h.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -220,23 +252,44 @@ class FvpAsset:
         return im
 
 
-def _split_char_and_pose(name: str) -> tuple[str, str]:
+def _parse_fvp_sprite_name(name: str) -> tuple[str, str, str, str]:
+    """Parse FVP sprite name into (character, pose, outfit, scale)."""
     if name.startswith("CHR_"):
-        rest = name[4:]
-        if "_" in rest:
-            char, pose = rest.split("_", 1)
-            return char, pose
-        return rest, name
-    if name.startswith("SD_"):
-        rest = name[3:]
-        if "_" in rest:
-            char, pose = rest.split("_", 1)
-            return f"{char} (SD)", pose
-        return f"{rest} (SD)", name
-    if "_" in name:
-        char, pose = name.split("_", 1)
-        return char, pose
-    return "立绘", name
+        parts = name[4:].split("_")
+        char = parts[0] if parts else "角色"
+        rest = parts[1:]
+    elif name.startswith("SD_"):
+        parts = name[3:].split("_")
+        char = f"{parts[0]} (SD)" if parts else "SD"
+        rest = parts[1:]
+    elif "_" in name:
+        char, tail_s = name.split("_", 1)
+        rest = tail_s.split("_")
+    else:
+        return "立绘", name, "默认", "标准"
+
+    if len(rest) >= 2:
+        pose = rest[0]
+        tail = "_".join(rest[1:])
+    elif len(rest) == 1:
+        pose = rest[0]
+        tail = "默认"
+    else:
+        pose = "默认"
+        tail = "默认"
+
+    if tail.endswith(("吹出C", "吹出L", "吹出R")):
+        pose = f"{pose} (吹出)"
+        scale = tail[-1]
+        outfit = tail[:-3].rstrip("_") or "默认"
+    elif len(tail) >= 2 and tail[-1] in ("L", "U", "M", "S") and (ord(tail[-2]) > 127 or tail[-2] == "_"):
+        scale = tail[-1]
+        outfit = tail[:-1].rstrip("_") or "默认"
+    else:
+        scale = "标准"
+        outfit = tail or "默认"
+
+    return char, pose, outfit, scale
 
 
 def _cg_char_and_scene(name: str) -> tuple[str, str]:
@@ -293,7 +346,10 @@ def library(job, stop, log, progress) -> list[Sheet]:
             if not explicit:
                 if w < 640 or h < 480 or w < h:
                     continue
-                if low.startswith(("bg", "chr_", "sd_")) or re.match(r"^\d{4,6}w", low):
+                if low.startswith(("bg", "chr_")) or re.match(r"^\d{4,6}w", low):
+                    continue
+                # Keep full-frame RGB SD Event CGs (e.g. SD_e001a), skip transparent chibi sprites
+                if low.startswith("sd_") and fmt != 0:
                     continue
             char, scene = _cg_char_and_scene(name)
             asset = FvpAsset(arc, stamp, name, off, sz, (w, h), 0)
@@ -321,61 +377,158 @@ def library(job, stop, log, progress) -> list[Sheet]:
         face_map: dict[str, str] = {}
         face_entry_names: set[str] = set()
         for name in ordered_names:
-            _arc, _stamp, _off, _sz, (fmt, *_rest) = catalog_map[name]
             for suf in FACE_SUFFIXES:
                 if name.endswith(suf) and name[: -len(suf)] in catalog_map:
                     face_map[name[: -len(suf)]] = name
                     face_entry_names.add(name)
                     break
 
+        # Collect raw candidates grouped by (char, pose)
+        pose_buckets: dict[tuple[str, str], list[tuple[str, str, str]]] = defaultdict(list)
         for name in ordered_names:
             if name in face_entry_names:
                 continue
-            arc, stamp, off, sz, (fmt, w, h, _ox, _oy, frames) = catalog_map[name]
+            arc, stamp, off, sz, (fmt, w, h, _ox, _oy, _frames) = catalog_map[name]
             low = name.lower()
             if not explicit:
                 if fmt not in (1, 2) or h < 200:
                     continue
                 if re.match(r"^\d{4,6}w", low):
                     continue
-            char, pose = _split_char_and_pose(name)
-            base_asset = FvpAsset(arc, stamp, name, off, sz, (w, h), 0)
-            layers = [
-                Layer(
-                    base_asset,
-                    pose,
-                    ("身体 / 服装",),
-                    0,
-                    0,
-                    255,
-                    0,
-                    "原图",
-                    visible=True,
-                )
-            ]
-            face_name = face_map.get(name)
-            if face_name:
-                f_arc, f_stamp, f_off, f_sz, (f_fmt, fw, fh, fox, foy, f_frames) = catalog_map[face_name]
-                for f_idx in range(f_frames):
-                    f_asset = FvpAsset(f_arc, f_stamp, face_name, f_off, f_sz, (fw, fh), f_idx)
-                    layers.append(
-                        Layer(
-                            f_asset,
-                            f"表情 {f_idx + 1:02d}",
-                            ("表情",),
-                            fox,
-                            foy,
-                            255,
-                            f_idx + 1,
-                            "精确",
-                            visible=(f_idx == 0),
-                        )
+            char, pose, outfit, scale = _parse_fvp_sprite_name(name)
+            pose_buckets[(char, pose)].append((outfit, scale, name))
+
+        def _pose_sort_key(item: tuple[tuple[str, str], list]) -> tuple[str, int, int, str]:
+            char, pose = item[0]
+            is_bubble = 1 if "(吹出)" in pose else 0
+            prio = POSE_PRIORITY.get(pose, 50)
+            return (char, is_bubble, prio, pose)
+
+        total_variants = 0
+        deduped_aliases = 0
+
+        for (char, pose), raw_items in sorted(pose_buckets.items(), key=_pose_sort_key):
+            check(stop)
+            # Deduplicate byte-identical script aliases within the same scale (e.g. 私服_ネコ vs 私服ネコ)
+            by_size_sig: dict[tuple, list[tuple[str, str, str]]] = defaultdict(list)
+            for outfit, scale, name in raw_items:
+                arc, _st, _off, sz, (_fmt, w, h, ox, oy, _fr) = catalog_map[name]
+                fname = face_map.get(name)
+                fsz = catalog_map[fname][3] if fname else 0
+                by_size_sig[(scale, sz, fsz, w, h, ox, oy)].append((outfit, scale, name))
+
+            discard_names: set[str] = set()
+            for _sig, group in by_size_sig.items():
+                if len(group) < 2:
+                    continue
+                by_hash: dict[tuple[str, str], list[tuple[str, str, str]]] = defaultdict(list)
+                for outfit, scale, name in group:
+                    arc, _st, off, sz, _inf = catalog_map[name]
+                    b_hash = _slice_sha256(arc, off, sz)
+                    fname = face_map.get(name)
+                    if fname:
+                        f_arc, _fst, f_off, f_sz, _finf = catalog_map[fname]
+                        f_hash = _slice_sha256(f_arc, f_off, f_sz)
+                    else:
+                        f_hash = ""
+                    by_hash[(b_hash, f_hash)].append((outfit, scale, name))
+                for dup_list in by_hash.values():
+                    if len(dup_list) > 1:
+                        # Prefer cleaner name without extra underscores (e.g. 私服ネコ over 私服_ネコ)
+                        dup_list.sort(key=lambda x: (x[0].count("_"), len(x[0]), x[0]))
+                        for _, _, drop_nm in dup_list[1:]:
+                            discard_names.add(drop_nm)
+                            deduped_aliases += 1
+
+            kept = [(o, sc, nm) for o, sc, nm in raw_items if nm not in discard_names]
+            if not kept:
+                continue
+
+            # Preserve outfit discovery order; order scales canonically
+            outfit_order = list(dict.fromkeys(o for o, _, _ in kept))
+            outfit_rank = {o: i for i, o in enumerate(outfit_order)}
+            kept.sort(key=lambda x: (outfit_rank[x[0]], SCALE_ORDER.get(x[1], 99), x[1]))
+
+            variant_entries: list[VariantEntry] = []
+            single_only = len(kept) == 1
+
+            for outfit, scale, name in kept:
+                arc, stamp, off, sz, (_fmt, w, h, _ox, _oy, _frames) = catalog_map[name]
+                base_asset = FvpAsset(arc, stamp, name, off, sz, (w, h), 0)
+                face_name = face_map.get(name)
+                body_group = ("身体 / 服装",) if single_only else ("底图",)
+                layers: list[Layer] = [
+                    Layer(
+                        base_asset,
+                        outfit if outfit != "默认" else pose,
+                        body_group,
+                        0,
+                        0,
+                        255,
+                        0,
+                        "原图",
+                        visible=True,
                     )
-            sheets.append(Sheet(char, pose, (w, h), layers, base_asset.source))
+                ]
+                if face_name:
+                    f_arc, f_stamp, f_off, f_sz, (_ffmt, fw, fh, fox, foy, f_frames) = catalog_map[face_name]
+                    for f_idx in range(f_frames):
+                        f_asset = FvpAsset(f_arc, f_stamp, face_name, f_off, f_sz, (fw, fh), f_idx)
+                        layers.append(
+                            Layer(
+                                f_asset,
+                                f"表情 {f_idx + 1:02d}",
+                                ("表情",),
+                                fox,
+                                foy,
+                                255,
+                                f_idx + 1,
+                                "精确",
+                                visible=(f_idx == 0),
+                            )
+                        )
+                if single_only:
+                    sub_name = pose
+                elif scale == "标准":
+                    sub_name = f"{pose}-{outfit}"
+                else:
+                    sub_name = f"{pose}-{outfit}-{scale}"
+
+                sub_sheet = Sheet(char, sub_name, (w, h), layers, base_asset.source)
+                variant_entries.append(VariantEntry(outfit=outfit, scale=scale, sheet=sub_sheet))
+                total_variants += 1
+
+            if single_only and variant_entries[0].outfit == "默认" and variant_entries[0].scale == "标准":
+                sheets.append(variant_entries[0].sheet)
+                continue
+
+            # Choose preferred initial variant (standard outfit + 标准 scale)
+            pref_out = next((o for o in PREFERRED_OUTFITS if o in outfit_order), outfit_order[0])
+            pref_candidates = [v for v in variant_entries if v.outfit == pref_out]
+            default_var = next(
+                (v for v in pref_candidates if v.scale == "标准"),
+                next((v for v in pref_candidates if v.scale == "L"), pref_candidates[0]),
+            )
+            sheets.append(
+                Sheet(
+                    character=char,
+                    name=pose,
+                    size=default_var.sheet.size,
+                    layers=default_var.sheet.layers,
+                    source=default_var.sheet.source,
+                    variants=tuple(variant_entries),
+                )
+            )
+
+        if deduped_aliases:
+            log("info", f"已自动合并 {deduped_aliases} 个同字节服装别名条目")
 
     if not sheets:
         label_kind = "事件 CG" if cg_mode else "人物立绘"
         raise ValueError(f"未在 FVP 封包中找到可读取的{label_kind}")
 
-    log("success", f"已加载 {len(sheets)} 个 FVP 画布。")
+    if cg_mode:
+        log("success", f"已加载 {len(sheets)} 组 FVP 事件 CG。")
+    else:
+        log("success", f"已加载 {len(sheets)} 组 FVP 姿态（含 {total_variants} 套服装尺寸组合）。")
     return sheets
