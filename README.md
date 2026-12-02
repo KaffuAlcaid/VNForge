@@ -18,7 +18,7 @@ Release 页面同时提供 **Pure（纯净版）** 与 **Full（完整版）** �
 | 版本 | 适用场景 | 包含内容 | 特点 |
 | --- | --- | --- | --- |
 | **Pure（纯净版）** | 处理已解包散件、标准封包及内置解析器可直读的游戏（如未加密 `.xp3`、`TLG`、`G00`、AdvHD、Favorite FVP、Escude、Softpal PGD、Nitroplus NPA、工画堂 HyPack、Artemis、Circus 等） | 100% 纯 Python 打包的桌面主程序，**不含任何第三方 `.exe` / `.dll`** | 体积更小、**彻底零杀软误报**、不依赖任何外部二进制组件 |
-| **Full（完整版）** | 需要一站式处理加密封包（如 KiriKiri Hxv4 动态解包、BGI `CompressedBG` 等特殊封包）的玩家 | 纯净版主程序 + 构建时打包进 `tools/` 的原生 Windows 解包组件 | **解压即用、完全离线**，覆盖动态拆包到立绘导出，运行期绝不联网 |
+| **Full（完整版）** | 需要一站式处理加密封包（如 KiriKiri Hxv4 动态解包、BGI `CompressedBG` 等特殊封包）的玩家 | 纯净版主程序 + 构建时打包进 `tools/` 的原生 Windows 解包组件 | **解压即用**，从动态拆包到立绘导出均可离线完成 |
 
 > [!WARNING]
 > **杀毒软件报毒提示**：Full（完整版）内置的第三方组件 `YuaExtract` 在解包加密 KiriKiri 游戏时，需要启动游戏并通过 Microsoft Detours 向游戏进程注入挂钩 DLL（`Cxdec*.dll`）读取内存解密流。Windows Defender、火绒、360 等杀毒软件的启发式扫描常将此类“进程注入”工具误报为木马或风险程序并静默隔离 DLL，导致动态解包失败。
@@ -29,7 +29,7 @@ Release 页面同时提供 **Pure（纯净版）** 与 **Full（完整版）** �
 
 1. **导入资源**：将游戏安装目录、单个资源封包或已解包图层文件夹直接拖入窗口（或点击右上角“打开”选择），打开后可在顶栏随时切换 `立绘` 与 `CG` 视图。
 2. **拼装与导出**：左侧切换角色（或 CG 分组）及姿态，右侧点击卡片切换服装或表情，按住 `Ctrl` 点击可叠加同组部件；右下角可导出单张 PNG 或分层 PSD，也可通过 `+当前`、`+整组`、`+角色` 加入队列后批量导出。
-3. **数据与迁移**：程序不会修改原游戏目录，也不写入系统注册表；偏好设置保存在同目录 `data/settings.ini`，解包文件与图像缓存按游戏目录名保存在 `data/<游戏目录名>/`。升级版本时保留 `data` 文件夹即可。
+3. **数据与迁移**：程序不会修改原游戏目录，也不写入系统注册表；偏好设置保存在同目录 `data/settings.ini`，解包文件与图像缓存按游戏目录名保存在 `data/<游戏目录名>/`。升级时保留 `data/` 与 `plugins/`，即可保留原有设置、游戏缓存与已安装插件。
 
 ### Pure（纯净版）使用与扩展攻略
 
@@ -40,6 +40,12 @@ Release 页面同时提供 **Pure（纯净版）** 与 **Full（完整版）** �
 3. **按需升级补装扩展组件**：后续若遇到加密 KiriKiri 封包或 BGI `CompressedBG` 图像，无需重下整个软件，任选一种方式即可：
    - **放入 `tools/` 目录自动识别**：前往 [VNForge-tools Releases](https://github.com/KaffuAlcaid/VNForge-tools/releases) 下载全量包 `VNForge-tools.zip`（或只下不含注入组件的 `arc_unpacker.zip`），解压到 `VNForge/tools/` 目录下（保持 `tools/YuaExtract/YuaExtract.exe` 或 `tools/arc_unpacker/arc_unpacker.exe` 结构），重启后即与 Full 版完全一致。
    - **关联电脑上已有的工具**：如果你电脑里本来就有 `YuaExtract.exe` 或 `arc_unpacker.exe`，点击 VNForge 右上角齿轮“设置”，手动指定对应 `.exe` 的路径即可直接调用。
+
+## 插件生态与插件市场
+
+在顶栏点击“插件”打开插件中心。“已安装”页可从本地 ZIP 安装插件，也可启用、配置、重新扫描或卸载。切到“插件市场”后，点击“刷新市场”才会读取索引；支持更换索引地址、搜索、安装和更新。插件包由作者自行托管，市场安装会校验 SHA-256。启动、识别、解包和导出默认离线。启用导出插件后，可在工作台右下角的“扩展”中导出当前组合或队列。
+
+开发者可用 `py -3.13 VNForge.py --plugin-init my-plugin` 创建插件，再用 `--plugin-test` 调试、`--plugin-verify` 打包。参见[架构与兼容承诺](docs/PLUGIN_ARCHITECTURE.md)、[Python API 与可运行示例](docs/PLUGIN_API_PYTHON.md)、[Bridge 子进程协议](docs/PLUGIN_BRIDGE_SPEC.md)和[注册表与插件发布规范](docs/REGISTRY_SPEC.md)。
 
 ## 支持的游戏引擎
 
@@ -65,32 +71,32 @@ Release 页面同时提供 **Pure（纯净版）** 与 **Full（完整版）** �
 <details>
 <summary>从源码运行与本地打包说明</summary>
 
-需要 Windows 环境及 Python 3.11 或更高版本。主程序运行期完全离线，不包含任何联网请求代码。
+需要 Windows 环境及 Python 3.11 或更高版本。以下命令使用 Windows Python 3.13 启动器。联网获取解包组件仅在准备阶段执行。
 
 ### 源码启动
 
 ```bash
 # 安装运行依赖
-pip install numpy Pillow PySide6
+py -3.13 -m pip install numpy Pillow PySide6
 
 # 启动图形工作台（等同 Pure 纯净版能力）
-python VNForge.py
+py -3.13 VNForge.py
 
 # （可选）按 tools.json 自动拉取并校验 SHA-256 安装扩展解包组件，无需 git clone 整个工具仓库
-python scripts/fetch_tools.py
+py -3.13 scripts/fetch_tools.py
 ```
 
 ### 本地打包 Pure 与 Full 便携版
 
 ```bash
-pip install pyinstaller
+py -3.13 -m pip install pyinstaller
 
 # 仅打包零外部二进制的 Pure 纯净版
-python scripts/build_dist.py --edition pure
+py -3.13 scripts/build_dist.py --edition pure
 
 # 先拉取校验扩展组件，再同时打包 Pure 与 Full 两个版本
-python scripts/fetch_tools.py --dest build_tools
-python scripts/build_dist.py --edition both --tools-dir build_tools
+py -3.13 scripts/fetch_tools.py --dest build_tools
+py -3.13 scripts/build_dist.py --edition both --tools-dir build_tools
 ```
 
 ### 运行期目录结构
@@ -98,6 +104,7 @@ python scripts/build_dist.py --edition both --tools-dir build_tools
 | 路径 | 说明 |
 | --- | --- |
 | `tools/` | Full 版内置（或 Pure 版按需放入）的外部解包工具目录 |
+| `plugins/<id>/` | 已安装插件的清单、代码与自带资源 |
 | `data/settings.ini` | 界面偏好设置与自定义工具路径配置 |
 | `data/<游戏目录名>/unpacked/` | 解包后的原始图层与坐标文件 |
 | `data/<游戏目录名>/cache/` | 无损图像与缩略图缓存（二次打开时直接命中） |

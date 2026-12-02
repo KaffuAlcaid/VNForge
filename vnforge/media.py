@@ -125,7 +125,7 @@ def decode(data: bytes, *, prefix: bool = False) -> str:
     return ""
 
 
-def sniff(b: bytes) -> str:
+def sniff(b: bytes, suffix: str = "") -> str:
     for k in (b"TLG0", b"TLG5", b"TLG6"):
         if b.startswith(k + b".0\0"):
             return k.decode()
@@ -142,7 +142,13 @@ def sniff(b: bytes) -> str:
     s = decode(b, prefix=True).lstrip()
     if s.startswith("#layer_type\t"):
         return "TABLE"
-    return "TEXT" if s else "UNKNOWN"
+    if s:
+        return "TEXT"
+    from .loader import MANAGER
+
+    if custom := MANAGER.sniff_custom_image(b, suffix):
+        return custom
+    return "UNKNOWN"
 
 
 def app_dir() -> Path:
@@ -253,17 +259,22 @@ def normalize(f, kind, png, thumb):
             check(_worker_stop)
 
     tick()
-    with f.open("rb") as src:
-        if kind.startswith("TLG"):
-            image = decode_tlg(src, tick=tick)
-        else:
-            with Image.open(src) as im:
-                validate_size(im.size)
-                image = (
-                    ImageOps.exif_transpose(im).convert("RGBA")
-                    if kind == "JPEG"
-                    else im.convert("RGBA")
-                )
+    if kind.startswith("EXTIMG:"):
+        from .loader import MANAGER
+
+        image = MANAGER.decode_custom_image(f, kind, _worker_stop or Event())
+    else:
+        with f.open("rb") as src:
+            if kind.startswith("TLG"):
+                image = decode_tlg(src, tick=tick)
+            else:
+                with Image.open(src) as im:
+                    validate_size(im.size)
+                    image = (
+                        ImageOps.exif_transpose(im).convert("RGBA")
+                        if kind == "JPEG"
+                        else im.convert("RGBA")
+                    )
     tick()
     size = image.size
     png.parent.mkdir(parents=True, exist_ok=True)

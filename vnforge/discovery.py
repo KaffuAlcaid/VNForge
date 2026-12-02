@@ -141,6 +141,7 @@ class Source:
     containers: tuple = ()
     selected_name: str = ""
     asset_mode: str = "sprite"
+    plugin_id: str = ""
 
 
 def head(p: Path) -> bytes:
@@ -342,6 +343,19 @@ def installation(
     asset_mode: str = "sprite",
 ):
     tag = name_hint or gal_folder_name(root)
+    if selected is None:
+        from .loader import MANAGER
+
+        if hit := MANAGER.probe_best(root, asset_mode, stop, min_score=85):
+            p_mode, p_rec, _p_inst, p_res = hit
+            return Source(
+                p_mode,
+                root,
+                containers=p_res.containers or (root,),
+                selected_name=tag,
+                asset_mode=asset_mode,
+                plugin_id=p_rec.manifest.id,
+            )
     if selected is None and (s := circus(root, stop, asset_mode)):
         s.selected_name = tag
         return s
@@ -603,6 +617,19 @@ def installation(
             selected_name=tag,
             asset_mode=asset_mode,
         )
+    if selected is None:
+        from .loader import MANAGER
+
+        if hit := MANAGER.probe_best(root, asset_mode, stop, min_score=1):
+            p_mode, p_rec, _p_inst, p_res = hit
+            return Source(
+                p_mode,
+                root,
+                containers=p_res.containers or (root,),
+                selected_name=tag,
+                asset_mode=asset_mode,
+                plugin_id=p_rec.manifest.id,
+            )
     if other:
         sorted_other = tuple(
             sorted(other, key=lambda p: archive_score(p, asset_mode), reverse=True)
@@ -664,6 +691,18 @@ def discover(path: str | Path, stop, asset_mode: str = "sprite") -> Source:
         if not path.is_file():
             raise ValueError("找不到对应的游戏封包")
         b = head(path)
+        from .loader import MANAGER
+
+        if hit := MANAGER.probe_best(path, asset_mode, stop, min_score=85):
+            p_mode, p_rec, _p_inst, p_res = hit
+            return Source(
+                p_mode,
+                path,
+                containers=p_res.containers or (path,),
+                selected_name=tag,
+                asset_mode=asset_mode,
+                plugin_id=p_rec.manifest.id,
+            )
         if b.startswith(b"pf8"):
             if s := pfs_source(path, path, stop, asset_mode):
                 return _with_meta(s, tag, asset_mode)
@@ -761,8 +800,18 @@ def discover(path: str | Path, stop, asset_mode: str = "sprite") -> Source:
                 selected_name=tag,
                 asset_mode=asset_mode,
             )
-        if sniff(b) in RASTER:
+        if sniff(b, path.suffix) in RASTER or sniff(b, path.suffix).startswith("EXTIMG:"):
             return Source("image", path, selected_name=tag, asset_mode=asset_mode)
+        if hit := MANAGER.probe_best(path, asset_mode, stop, min_score=1):
+            p_mode, p_rec, _p_inst, p_res = hit
+            return Source(
+                p_mode,
+                path,
+                containers=p_res.containers or (path,),
+                selected_name=tag,
+                asset_mode=asset_mode,
+                plugin_id=p_rec.manifest.id,
+            )
         if path.suffix.lower() == ".exe":
             path = path.parent
         elif (

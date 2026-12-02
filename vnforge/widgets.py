@@ -73,6 +73,9 @@ PATHS = {
     "check": '<path d="m4 12 5 5L20 6"/>',
     "info": '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4m0-4h.01"/>',
     "link": '<path d="M14 4h6v6m0-6L10 14M18 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h6"/>',
+    "plugin": '<path d="M12 2v3m0 14v3M2 12h3m14 0h3M7 7h10v10H7z"/>',
+    "refresh": '<path d="M20 11A8 8 0 0 0 6.3 6.3L4 8.5M4 4v4.5h4.5M4 13a8 8 0 0 0 13.7 4.7L20 15.5M20 20v-4.5h-4.5"/>',
+    "trash": '<path d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13"/>',
 }
 
 

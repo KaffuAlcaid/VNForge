@@ -171,6 +171,63 @@ def run(job: Job, stop, log, progress):
         from .decoders.pgd import library
 
         return library(job, stop, log, progress)
+    if job.mode == "ext_decoder":
+        from .api.v1 import translate_sheet_spec
+        from .loader import MANAGER
+
+        MANAGER.ensure_loaded()
+        rec = MANAGER.records.get(job.adapter)
+        if not rec or not rec.decoders:
+            raise ValueError(f"未找到已启用的解码插件：{job.adapter}")
+        ctx = MANAGER.make_context(
+            rec,
+            game_root=job.root if job.root.is_dir() else job.root.parent,
+            selected_path=job.root,
+            asset_mode=job.asset_mode,
+            containers=tuple(Path(c) for c in job.containers if isinstance(c, (str, Path))),
+            project_dir=job.project_dir,
+            workers=job.workers,
+            timeout=job.timeout,
+            stop=stop,
+            log=log,
+            progress=progress,
+        )
+        specs = rec.decoders[0].build_sheets(ctx)
+        if not specs:
+            raise ValueError(f"插件 {rec.manifest.name} 未返回任何可用画布")
+        log("success", f"插件 {rec.manifest.name} 已加载 {len(specs)} 组画布")
+        return [translate_sheet_spec(s) for s in specs]
+
+    if job.mode == "ext_archive":
+        from .loader import MANAGER
+
+        MANAGER.ensure_loaded()
+        rec = MANAGER.records.get(job.adapter)
+        if not rec or not rec.archives:
+            raise ValueError(f"未找到已启用的拆包插件：{job.adapter}")
+        ctx = MANAGER.make_context(
+            rec,
+            game_root=job.root if job.root.is_dir() else job.root.parent,
+            selected_path=job.root,
+            asset_mode=job.asset_mode,
+            containers=tuple(Path(c) for c in job.containers if isinstance(c, (str, Path))),
+            project_dir=job.project_dir,
+            workers=job.workers,
+            timeout=job.timeout,
+            stop=stop,
+            log=log,
+            progress=progress,
+        )
+        extracted = rec.archives[0].extract_archive(ctx)
+        check(stop)
+        if isinstance(extracted, Path):
+            job.root = extracted.resolve()
+            job.mode = "directory"
+        else:
+            file_list = [Path(p).resolve() for p in extracted]
+            job.root = ctx.unpacked_dir.resolve()
+            job.included = set(file_list)
+            job.mode = "directory"
 
     allowed = intake(job, stop, log, progress)
     job.root = job.root.resolve()
@@ -188,7 +245,7 @@ def run(job: Job, stop, log, progress):
         try:
             with f.open("rb") as h:
                 head = h.read(1024)
-                kind = sniff(head)
+                kind = sniff(head, f.suffix)
                 if not external:
                     stats[kind] += 1
                 if kind in {"TABLE", "TEXT"}:
@@ -200,15 +257,19 @@ def run(job: Job, stop, log, progress):
                         tables.append(parse_table(f, s))
                     elif kind == "TEXT":
                         names.read(s, f)
-                elif not external and kind in {
-                    "TLG0",
-                    "TLG5",
-                    "TLG6",
-                    "PNG",
-                    "JPEG",
-                    "WEBP",
-                    "BMP",
-                }:
+                elif not external and (
+                    kind
+                    in {
+                        "TLG0",
+                        "TLG5",
+                        "TLG6",
+                        "PNG",
+                        "JPEG",
+                        "WEBP",
+                        "BMP",
+                    }
+                    or kind.startswith("EXTIMG:")
+                ):
                     imgs.append((f, kind))
         except (OSError, ValueError, TypeError) as e:
             log("warn", f"{f.name}：{e}")

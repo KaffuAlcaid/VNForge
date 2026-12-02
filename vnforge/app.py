@@ -31,9 +31,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .api.v1 import BatchExportRequest, SingleExportRequest
 from .discovery import discover
 from .export import batch, compose, filename, png, psd
 from .intake import run
+from .loader import MANAGER
 from .media import Cancelled, check
 from .options import AboutDialog, Preferences, SettingsDialog
 from .plugins.dynamic_kirikiri import HANDOFF_READY
@@ -124,6 +126,7 @@ class Workshop(QMainWindow):
         self.closing = False
         self.job = None
         self.loaded_job = None
+        self.loaded_root = None
         self.source = None
         self.origin_path: Path | None = None
         self.asset_mode = "sprite"
@@ -198,6 +201,8 @@ class Workshop(QMainWindow):
 
         self.open_btn = btn("打开", self.open_menu, "open", "quiet")
         head.addWidget(self.open_btn)
+        self.plugin_btn = btn("插件", self.open_plugins, "plugin", "quiet")
+        head.addWidget(self.plugin_btn)
         head.addWidget(tool("settings", "设置", self.settings))
         head.addWidget(tool("info", "关于", self.about))
         head.addSpacing(6)
@@ -406,6 +411,8 @@ class Workshop(QMainWindow):
         )
         export_row.addWidget(self.png_btn, 3)
         export_row.addWidget(self.psd_btn, 2)
+        self.ext_export_btn = btn("扩展", self.open_ext_export_menu, "plugin", "secondary")
+        export_row.addWidget(self.ext_export_btn)
         rb.addLayout(export_row)
 
         q_row = QHBoxLayout()
@@ -498,6 +505,19 @@ class Workshop(QMainWindow):
     def about(self) -> None:
         AboutDialog(self.prefs, self).exec()
 
+    def open_plugins(self) -> None:
+        from .plugin_ui import PluginCenterDialog
+
+        PluginCenterDialog(self.prefs, self).exec()
+        self._refresh_exporter_button()
+
+    def _refresh_exporter_button(self) -> None:
+        exporters = MANAGER.active_exporters()
+        self.ext_export_btn.setVisible(bool(exporters))
+        self.ext_export_btn.setEnabled(self.stop is None and (
+            self.sheet is not None or bool(self.queue) and any(e.supports_batch for _, e in exporters)
+        ))
+
     def _refresh_dynamic_tool_badge(self) -> None:
         exe = self.prefs.resolve_tool("dynamic_kirikiri")
         if exe and exe.is_file():
@@ -530,6 +550,7 @@ class Workshop(QMainWindow):
                 "npa",
                 "hypack",
                 "pgd",
+                "ext_decoder",
             )
         ):
             m.addSeparator()
@@ -633,6 +654,8 @@ class Workshop(QMainWindow):
             "hypack",
             "pgd",
             "static",
+            "ext_decoder",
+            "ext_archive",
         ):
             self.import_job(self.prefs.job(source))
             return
@@ -744,6 +767,8 @@ class Workshop(QMainWindow):
     def set_buttons(self) -> None:
         busy = self.stop is not None
         self.open_btn.setEnabled(not busy)
+        self.plugin_btn.setEnabled(not busy)
+        self._refresh_exporter_button()
         self.sprite_mode_btn.setEnabled(not busy)
         self.cg_mode_btn.setEnabled(not busy)
         self.accept_btn.setEnabled(not busy)
@@ -851,6 +876,7 @@ class Workshop(QMainWindow):
                 self.import_error(str(e))
         elif action == "导入图层":
             self.loaded_job = self.job
+            self.loaded_root = self.source.path if self.source else self.job.root
             self.populate(result)
             total_canvases = sum(
                 len(s.variants) if getattr(s, "variants", ()) else 1 for s in result
@@ -1435,6 +1461,64 @@ class Workshop(QMainWindow):
 
         self.start("导出 " + ext.upper(), write)
 
+    def open_ext_export_menu(self) -> None:
+        menu = QMenu(self)
+        for rec, exp in MANAGER.active_exporters():
+            ext = exp.file_extension.lstrip(".")
+            action = menu.addAction(f"导出 {exp.format_label} (.{ext})")
+            action.setEnabled(self.sheet is not None)
+            action.triggered.connect(lambda _, r=rec, e=exp: self._export_plugin(r, e, False))
+            if exp.supports_batch and self.queue:
+                action = menu.addAction(f"队列批量导出 {exp.format_label}（{len(self.queue)} 项）")
+                action.triggered.connect(lambda _, r=rec, e=exp: self._export_plugin(r, e, True))
+        menu.exec(self.ext_export_btn.mapToGlobal(self.ext_export_btn.rect().bottomLeft()))
+        menu.deleteLater()
+
+    def _export_plugin(self, rec, exp, batch_mode: bool) -> None:
+        ext = exp.file_extension.lstrip(".")
+        if not re.fullmatch(r"[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*", ext):
+            self.message("插件声明的导出扩展名无效", "error")
+            return
+        if batch_mode:
+            entries = tuple(self.queue)
+            chosen = QFileDialog.getExistingDirectory(self, "选择队列导出目录")
+        else:
+            s, ids = self.sheet, self.selected()
+            if not s or not ids:
+                self.message("请先勾选要导出的图层", "warn")
+                return
+            title = filename(self.titles[s.character] + "-" + self._current_pose_export_stem())
+            entries = ((s, ids, title),)
+            chosen = QFileDialog.getSaveFileName(self, "导出 " + exp.format_label,
+                f"{title}.{ext}", f"{exp.format_label} (*.{ext})")[0]
+        if not chosen or not entries:
+            return
+        dst = Path(chosen)
+        trim = self.prefs.trim_enabled()
+        root = self.loaded_root or entries[0][0].source or Path.cwd()
+        root = root if root.is_dir() else root.parent
+        mode = self.loaded_job.asset_mode if self.loaded_job else self.asset_mode
+        project = self.loaded_job.project_dir if self.loaded_job else None
+        workers = self.prefs.workers()
+
+        def write(stop):
+            ctx = MANAGER.make_context(rec, game_root=root, selected_path=dst,
+                asset_mode=mode, project_dir=project, workers=workers, stop=stop,
+                log=self.bus.log.emit, progress=self.bus.progress.emit)
+
+            def request(s, ids, path):
+                return SingleExportRequest(path, s.character, s.name, s.size, tuple(ids), trim,
+                    _compose_fn=lambda trim_flag: compose(s, ids, stop, trim_flag), _sheet_obj=s)
+
+            if batch_mode:
+                items = tuple(request(s, ids, dst / f"{i:04d}-{filename(title)}.{ext}")
+                              for i, (s, ids, title) in enumerate(entries, 1))
+                return exp.export_batch(BatchExportRequest(dst, items, trim), ctx)
+            s, ids, _ = entries[0]
+            return exp.export_single(request(s, ids, dst), ctx)
+
+        self.start("导出 " + exp.format_label, write)
+
     def _append_entries(self, entries: list[tuple[object, tuple[int, ...], str]]) -> None:
         existing = {(id(old), k) for old, k, _ in self.queue}
         added = 0
@@ -1733,6 +1817,10 @@ class Workshop(QMainWindow):
 
 
 def main() -> int:
+    if any(arg.startswith("--plugin-") for arg in sys.argv[1:]):
+        from .mdk import run_mdk_cli
+
+        return run_mdk_cli(sys.argv[1:])
     app = QApplication(sys.argv)
     app.setApplicationName("VNForge")
     app.setStyle(WorkshopStyle("Fusion"))

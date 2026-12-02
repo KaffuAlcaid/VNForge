@@ -88,6 +88,16 @@ EXCLUDED_MODULES = [
 ]
 
 HIDDEN_IMPORTS = [
+    "vnforge.api",
+    "vnforge.api.v1",
+    "vnforge.api.v1.model",
+    "vnforge.api.v1.plugins",
+    "vnforge.api.v1.context",
+    "vnforge.api.v1.utils",
+    "vnforge.loader",
+    "vnforge.marketplace",
+    "vnforge.plugin_ui",
+    "vnforge.mdk",
     "vnforge.plugins.static_cli",
     "vnforge.plugins.dynamic_kirikiri",
     "vnforge.decoders.tlg",
@@ -240,7 +250,10 @@ def copy_tools_into(tools_src: Path, tools_dst: Path) -> None:
             f"Tools directory not found: {tools_src}. Run 'python scripts/fetch_tools.py' first."
         )
     tools_dst.mkdir(parents=True, exist_ok=True)
-    allowed = {"YuaExtract", "arc_unpacker", "THIRD_PARTY_NOTICES.txt"}
+    allowed = {"YuaExtract", "arc_unpacker", "THIRD_PARTY_NOTICES.txt", "NOTICE.txt",
+               "YuaExtract-AGPL-3.0.txt", "YuaExtract-Detours-LICENSE.txt",
+               "YuaExtract-WebView2-LICENSE.txt", "GPL-3.0.txt",
+               "arc_unpacker-LICENSE.txt", "arc_unpacker-THANKS.txt"}
     for item in tools_src.iterdir():
         if item.name not in allowed:
             continue
@@ -317,6 +330,7 @@ def build_distributions(
         prune_runtime(app_dir)
         shutil.copy2(REPO_ROOT / "LICENSE", app_dir / "LICENSE")
         shutil.copy2(REPO_ROOT / "README.md", app_dir / "README.md")
+        shutil.copytree(REPO_ROOT / "docs", app_dir / "docs")
 
         smoke_test_exe(app_dir)
         print("[3/4] Offscreen startup smoke-test passed.")

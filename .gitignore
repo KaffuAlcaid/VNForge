@@ -25,6 +25,7 @@ wheels/
 
 # Portable runtime data, cache & unpacked game assets
 /data/
+/plugins/
 VNForge_Output/
 Extractor_Output/
 Extractor_Log/

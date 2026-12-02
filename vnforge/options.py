@@ -106,6 +106,10 @@ class Preferences:
                 resolved = self.resolve_tool("static_cli")
                 if resolved:
                     job.tool = str(resolved)
+        elif mode in ("ext_decoder", "ext_archive"):
+            job.mode = mode
+            job.adapter = getattr(source, "plugin_id", "")
+            job.containers = source.containers
         elif mode in ("dynamic", "static"):
             chosen = archive or source.archives[0]
             job.mode = mode
