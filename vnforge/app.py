@@ -273,12 +273,23 @@ class Workshop(QMainWindow):
         self.game_choices = QComboBox()
         panel.addWidget(self.game_choices)
 
+        self.exe_row = QWidget()
+        er_layout = QHBoxLayout(self.exe_row)
+        er_layout.setContentsMargins(0, 0, 0, 0)
+        er_layout.setSpacing(10)
+        er_layout.addWidget(label("主程序", "muted"))
+        self.exe_choices = QComboBox()
+        self.exe_choices.currentIndexChanged.connect(self._sync_dynamic_summary)
+        er_layout.addWidget(self.exe_choices, 1)
+        panel.addWidget(self.exe_row)
+
         self.archive_row = QWidget()
         ar_layout = QHBoxLayout(self.archive_row)
         ar_layout.setContentsMargins(0, 0, 0, 0)
         ar_layout.setSpacing(10)
         ar_layout.addWidget(label("目标封包", "muted"))
         self.archive_choices = QComboBox()
+        self.archive_choices.currentIndexChanged.connect(self._sync_dynamic_summary)
         ar_layout.addWidget(self.archive_choices, 1)
         panel.addWidget(self.archive_row)
 
@@ -291,7 +302,7 @@ class Workshop(QMainWindow):
         self.confirm_hint.hide()
         panel.addWidget(self.confirm_hint)
 
-        self.accept_btn = btn("一键动态提取", self.accept_source, "bolt", "primary")
+        self.accept_btn = btn("打开", self.accept_source, "folder", "primary")
         panel.addWidget(self.accept_btn)
 
         sub_actions = QHBoxLayout()
@@ -640,6 +651,7 @@ class Workshop(QMainWindow):
 
     def found(self, source) -> None:
         self.source = source
+        self.accept_btn.show()
         if source.kind in (
             "directory",
             "image",
@@ -671,8 +683,14 @@ class Workshop(QMainWindow):
         is_dynamic = source.kind == "dynamic"
         self.game_choices.setVisible(is_library)
         self.game_choices.clear()
+        self.exe_row.setVisible(is_dynamic and len(source.games) > 1)
+        self.exe_choices.blockSignals(True)
+        self.exe_choices.clear()
+        self.exe_choices.blockSignals(False)
         self.archive_row.setVisible(is_dynamic and len(source.archives) > 1)
+        self.archive_choices.blockSignals(True)
         self.archive_choices.clear()
+        self.archive_choices.blockSignals(False)
         self.capture.setVisible(is_dynamic)
         self.existing_dir_btn.setVisible(is_dynamic)
         self.tool_badge.setVisible(is_dynamic)
@@ -691,16 +709,33 @@ class Workshop(QMainWindow):
                 or (source.path.stem if source.path.is_file() else source.path.name)
             )
             self.confirm_title.setText(title)
+            self.exe_choices.blockSignals(True)
+            for g in source.games:
+                self.exe_choices.addItem(g.name, g)
+            self.exe_choices.blockSignals(False)
+            self.archive_choices.blockSignals(True)
             for arc in source.archives:
                 self.archive_choices.addItem(arc.name, arc)
-            exe_name = source.games[0].name if source.games else "未找到 32 位主程序"
-            target_arc = source.archives[0].name
-            self.detected.setText(f"主程序：{exe_name}\n立绘包：{target_arc}")
+            self.archive_choices.blockSignals(False)
+            self._sync_dynamic_summary()
             self._refresh_dynamic_tool_badge()
             self.capture.setChecked(self.prefs.stringhash_enabled())
-            self.accept_btn.setText("一键动态提取")
+            self.accept_btn.setText("打开 YuaExtract 手动提取")
             self.accept_btn.setIcon(icon("bolt", "#FFFFFF"))
-            self.status.setText(f"待提取：{target_arc}")
+
+    def _sync_dynamic_summary(self, _index: int = -1) -> None:
+        if not self.source or self.source.kind != "dynamic":
+            return
+        cur_exe = self.exe_choices.currentData() or (
+            self.source.games[0] if self.source.games else None
+        )
+        cur_arc = self.archive_choices.currentData() or (
+            self.source.archives[0] if self.source.archives else None
+        )
+        exe_name = cur_exe.name if cur_exe else "未找到 32 位主程序"
+        target_arc = cur_arc.name if cur_arc else ""
+        self.detected.setText(f"主程序：{exe_name}\n立绘包：{target_arc}")
+        self.status.setText(f"待提取：{target_arc}")
 
     def accept_source(self) -> None:
         if self.stop or not self.source:
@@ -714,6 +749,11 @@ class Workshop(QMainWindow):
 
     def start_source_job(self) -> None:
         try:
+            chosen_game = (
+                self.exe_choices.currentData()
+                if self.exe_row.isVisible() and self.exe_choices.currentData()
+                else None
+            )
             chosen_arc = (
                 self.archive_choices.currentData()
                 if self.archive_row.isVisible() and self.archive_choices.currentData()
@@ -725,6 +765,7 @@ class Workshop(QMainWindow):
                     self.source,
                     archive=chosen_arc,
                     capture=self.capture.isChecked(),
+                    game=chosen_game,
                 )
             )
         except (ValueError, OSError) as e:
@@ -751,7 +792,11 @@ class Workshop(QMainWindow):
         self.takeover_now_btn.setEnabled(False)
         if job.mode == "dynamic":
             self.confirm_hint.setStyleSheet("")
-            self.confirm_hint.setText("已拉起提取器，等待解包完成…")
+            self.confirm_hint.setText(
+                "已打开 YuaExtract：① 点击「步骤1」启动游戏后，将所需 .xp3（若立绘拆分为 char.xp3 + parts.xp3 等多包可一并拖入）拖入弹出的解包小窗；"
+                "② 如需还原文件名可继续步骤 2、3；③ 全部完成后关闭 YuaExtract 或点击下方「立即接管已写出文件」进入工作台。"
+                "（若汉化主程序注入失败，请取消后在主程序下拉框切换原版 EXE）"
+            )
             self.confirm_hint.show()
         self.start(
             "导入图层",
@@ -773,6 +818,7 @@ class Workshop(QMainWindow):
         self.cg_mode_btn.setEnabled(not busy)
         self.accept_btn.setEnabled(not busy)
         self.existing_dir_btn.setEnabled(not busy)
+        self.exe_choices.setEnabled(not busy)
         self.archive_choices.setEnabled(not busy)
         self.capture.setEnabled(not busy)
         self.cancel_btn.setVisible(busy)

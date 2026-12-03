@@ -182,7 +182,7 @@ def archive_score(p: Path, asset_mode: str = "sprite"):
             has_sig(p),
         )
     return (
-        s == "fgimage",
+        s in {"fgimage", "char", "chara"},
         any(
             k in s
             for k in (
@@ -190,6 +190,9 @@ def archive_score(p: Path, asset_mode: str = "sprite"):
                 "standing",
                 "tachie",
                 "chara",
+                "char",
+                "parts",
+                "bust",
                 "sprite",
                 "立绘",
                 "立ち絵",
@@ -205,7 +208,23 @@ def archive_score(p: Path, asset_mode: str = "sprite"):
 def game_score(p: Path, root: Path):
     stem = re.sub(r"[\W_]", "", p.stem.casefold())
     folder = re.sub(r"[\W_]", "", root.name.casefold())
-    return has_sig(p), stem == folder, -len(p.name)
+    has_steam_dll = any(
+        (root / dll).is_file() for dll in ("steam_api.dll", "steam_api64.dll")
+    )
+    is_playable_override = bool(
+        re.search(
+            r"(?:^|[_ .-])(?:crack|nodrm|chs|cn|patched|launch)$",
+            p.stem,
+            re.I,
+        )
+    )
+    return (
+        has_steam_dll and is_playable_override,
+        has_sig(p),
+        is_playable_override,
+        stem == folder,
+        -len(p.name),
+    )
 
 
 def circus(root: Path, stop, asset_mode: str = "sprite"):
@@ -599,16 +618,19 @@ def installation(
                 asset_mode=asset_mode,
             )
         dynamic = _xp3_needs_dynamic(target, games)
-        legacy_unpacked = (
-            root / ("Extractor_Output" if dynamic else "VNForge_Output") / target.stem
+        output_names = (
+            ("Restored_Extractor_Output", "StaticHash_Output", "Extractor_Output")
+            if dynamic else ("VNForge_Output",)
         )
-        if _has_raster_files(legacy_unpacked, stop):
-            return Source(
-                "directory",
-                legacy_unpacked,
-                selected_name=tag,
-                asset_mode=asset_mode,
-            )
+        for output_name in output_names:
+            legacy_unpacked = root / output_name / target.stem
+            if _has_raster_files(legacy_unpacked, stop):
+                return Source(
+                    "directory",
+                    legacy_unpacked,
+                    selected_name=tag,
+                    asset_mode=asset_mode,
+                )
         return Source(
             "dynamic" if dynamic else "static",
             root,

@@ -69,7 +69,13 @@ class Preferences:
             extra_dir=self.tools_dir() or None,
         )
 
-    def job(self, source, archive: Path | None = None, capture: bool | None = None) -> Job:
+    def job(
+        self,
+        source,
+        archive: Path | None = None,
+        capture: bool | None = None,
+        game: Path | None = None,
+    ) -> Job:
         mode = source.kind
         use_capture = self.stringhash_enabled() if capture is None else bool(capture)
         tag = getattr(source, "selected_name", "") or folder_tag(source.path)
@@ -114,7 +120,7 @@ class Preferences:
             chosen = archive or source.archives[0]
             job.mode = mode
             job.archive = chosen
-            job.game = source.games[0] if source.games else None
+            job.game = game or (source.games[0] if source.games else None)
             adapter_key = "dynamic_kirikiri" if mode == "dynamic" else "static_cli"
             resolved = self.resolve_tool(adapter_key)
             if resolved:

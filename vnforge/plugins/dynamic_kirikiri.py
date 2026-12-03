@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import blake2b
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ HASH_LOG_NAMES = {
     "directoryhash.log",
     "universal.log",
     "hashrestore_recoverednames.lst",
+    "hashrestore_recoverednames.txt",
 }
 
 
@@ -36,16 +38,40 @@ def pe32(path: Path) -> bool:
 
 def snapshot(root: Path, stop) -> dict[Path, tuple[int, int]]:
     result: dict[Path, tuple[int, int]] = {}
+    if root.is_symlink() or root.resolve() != root.absolute():
+        raise ValueError(f"输出目录指向了其他位置：{root}")
     if not root.exists():
         return result
     for f in files(root, stop):
         try:
             s = f.stat()
-            if s.st_size > 0:
-                result[f.resolve()] = (s.st_mtime_ns, s.st_size)
+            result[f.resolve()] = (s.st_mtime_ns, s.st_size)
         except OSError:
             pass
     return result
+
+
+def _changed_files(root: Path, before, stop) -> set[Path]:
+    return {p for p, stamp in snapshot(root, stop).items() if before.get(p) != stamp}
+
+
+def _file_fingerprint(p: Path) -> tuple[int, bytes]:
+    with p.open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        head = f.read(4096)
+        f.seek(max(0, size - 4096))
+        return size, blake2b(head + f.read(4096)).digest()
+
+
+def _same_contents(a: Path, b: Path) -> bool:
+    # Large files can have identical headers and trailers but different payloads.
+    with a.open("rb") as left, b.open("rb") as right:
+        while True:
+            block = left.read(256 * 1024)
+            if block != right.read(256 * 1024):
+                return False
+            if not block:
+                return True
 
 
 def _collect_hash_maps(tool_dir: Path, game_dir: Path, maps_dest: Path | None) -> list[Path]:
@@ -54,10 +80,13 @@ def _collect_hash_maps(tool_dir: Path, game_dir: Path, maps_dest: Path | None) -
         tool_dir / "Log",
         tool_dir / "StringHash",
         tool_dir / "StringHashDumper_Output",
+        tool_dir / "StaticHash_Output",
         game_dir / "Log",
         game_dir / "Extractor_Log",
         game_dir / "StringHash",
         game_dir / "StringHashDumper_Output",
+        game_dir / "Restored_Extractor_Output",
+        game_dir / "StaticHash_Output",
     ]
     seen: set[Path] = set()
     for d in search_dirs:
@@ -87,28 +116,55 @@ def _collect_hash_maps(tool_dir: Path, game_dir: Path, maps_dest: Path | None) -
     return found
 
 
-def _migrate_to_data_dir(
-    changed_files: set[Path],
-    source_root: Path,
-    dest_root: Path,
+def _archive_outputs(
+    before: dict[Path, dict[Path, tuple[int, int]]],
     extractor_base: Path,
+    dest_root: Path,
+    archive_stem: str,
     stop,
     progress,
-) -> set[Path]:
-    source_root = source_root.resolve()
-    dest_root = dest_root.resolve()
-    if source_root == dest_root:
-        return changed_files
+    log,
+) -> tuple[Path, set[Path]]:
+    named: dict[tuple[int, bytes], list[Path]] = {}
+    items: list[tuple[Path, Path]] = []
+    duplicates: dict[Path, Path] = {}
+    for base, initial in before.items():  # Restored, static, then raw.
+        for src in sorted(_changed_files(base, initial, stop)):
+            check(stop)
+            fp = _file_fingerprint(src)
+            if base == extractor_base:
+                match = next((p for p in named.get(fp, ()) if _same_contents(src, p)), None)
+                if match is not None:
+                    if src not in initial:
+                        duplicates[src] = match
+                    continue
+            else:
+                named.setdefault(fp, []).append(src)
+            items.append((src, src.relative_to(base)))
 
-    dest_root.mkdir(parents=True, exist_ok=True)
+    subdirs = {rel.parts[0] for _, rel in items if len(rel.parts) > 1}
+    sub_name = next(iter(subdirs)) if len(subdirs) == 1 else None
+    if sub_name and sub_name.casefold() != archive_stem.casefold():
+        parent = dest_root.parent
+        dest_root = (parent / sub_name).resolve()
+        if dest_root.parent != parent:
+            raise ValueError(f"归档目录指向了其他位置：{dest_root}")
+
     migrated: set[Path] = set()
-    ordered = sorted(changed_files)
-    total = len(ordered)
-    for idx, src in enumerate(ordered, 1):
+    archived: dict[Path, Path] = {}
+    total = len(items)
+    for idx, (src, rel) in enumerate(items, 1):
         check(stop)
-        rel = src.relative_to(source_root)
+        if sub_name and len(rel.parts) > 1:
+            rel = rel.relative_to(sub_name)
         dst = (dest_root / rel).resolve()
         if not dst.is_relative_to(dest_root):
+            raise ValueError(f"归档文件超出目标目录：{rel}")
+        if dst in migrated:
+            if _same_contents(src, dst):
+                archived[src] = dst
+            else:
+                log("warn", f"同名文件内容不同，已在原目录保留：{src}")
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -120,18 +176,25 @@ def _migrate_to_data_dir(
             except OSError:
                 pass
         migrated.add(dst)
+        archived[src] = dst
         if idx == 1 or idx == total or idx % 32 == 0:
             progress(idx, total, "正在归档解包数据至 ./data 目录")
 
-    # Prune empty temporary directories left under game_dir/Extractor_Output
-    if extractor_base.is_dir():
-        for dirpath, dirnames, filenames in os.walk(extractor_base, topdown=False):
-            if not dirnames and not filenames:
+    for src, match in duplicates.items():
+        check(stop)
+        if match in archived and _same_contents(src, archived[match]):
+            src.unlink()
+    for base in before:
+        if base.is_dir():
+            for folder_name, _, _ in os.walk(base, topdown=False):
+                folder = Path(folder_name)
+                if folder == base or folder.resolve() != folder:
+                    continue
                 try:
-                    Path(dirpath).rmdir()
+                    folder.rmdir()
                 except OSError:
                     pass
-    return migrated
+    return dest_root, migrated
 
 
 def extract(job, stop, log, progress):
@@ -149,12 +212,12 @@ def extract(job, stop, log, progress):
         if f.read(11) != b"XP3\r\n \n\x1a\x8bg\x01":
             raise ValueError("目标文件不是有效的 XP3 封包")
 
-    extractor_base = game.parent / "Extractor_Output"
-    staging_root = (job.staging or (extractor_base / archive.stem)).resolve()
+    game_dir = game.resolve().parent
+    restored_base = game_dir / "Restored_Extractor_Output"
+    static_base = game_dir / "StaticHash_Output"
+    extractor_base = game_dir / "Extractor_Output"
+    before = {base: snapshot(base, stop) for base in (restored_base, static_base, extractor_base)}
     dest_root = job.root.resolve()
-
-    old_staging = snapshot(staging_root, stop)
-    old_base = snapshot(extractor_base, stop)
 
     log_dirs = [
         tool.parent / "Log",
@@ -171,24 +234,18 @@ def extract(job, stop, log, progress):
                 except OSError:
                     pass
 
-    log(
-        "info",
-        f"已启动动态提取：{game.name} → {archive.name}（完成后将自动归档至 {dest_root}）",
-    )
     proc = subprocess.Popen(
         [str(tool), str(game.resolve())],
         cwd=tool.parent,
         stdin=subprocess.DEVNULL,
         env={**os.environ, "YUA_LEGACY_WIN32": "1"},
     )
-    progress(0, 0, f"等待提取 {archive.name}")
+    log("info", f"已打开 YuaExtract：{game.name} → {archive.name}")
+    progress(0, 0, f"外部窗口已打开，等待 {archive.name} 的输出")
 
-    start = time.monotonic()
     tails: dict[Path, str] = {}
-    extracted = False
-    extracted_at = 0.0
     last_count = 0
-    next_scan = start + 0.8
+    next_scan = time.monotonic() + 0.8
 
     done_pattern = re.compile(
         r"Extract (?:Completed|Successed|Completed With Errors):\s*(.+?)\s*$",
@@ -233,82 +290,52 @@ def extract(job, stop, log, progress):
                         m = done_pattern.search(line)
                         if m:
                             finished_pkg = Path(m[1].strip().strip('"')).name
-                            if "With Errors" in line:
+                            if "with errors" in line.casefold():
                                 log("warn", f"提取器报告部分条目异常（{finished_pkg}），将接管已成功写出的资源")
                             else:
                                 log("success", f"检测到提取完成信号：{finished_pkg}")
-                            extracted = True
-                            if not extracted_at:
-                                extracted_at = now_ts
+                            progress(0, 0, f"{HANDOFF_READY}（已完成 {finished_pkg}，可继续拖入其他封包或执行步骤 2、3；全部完成后关闭 YuaExtract 或点击「立即接管」）")
                         elif "CxdecPeUnpacker.dll" in line and "code=126" in line:
-                            raise RuntimeError(
+                            log(
+                                "error",
                                 "外部提取器缺少脱壳依赖模块 (CxdecPeUnpacker.dll)，请更新 tools/ 下的完整版提取器"
                             )
                 except OSError:
                     continue
 
         if now_ts >= next_scan:
-            cur_staging = snapshot(staging_root, stop)
-            changed_count = sum(1 for p, v in cur_staging.items() if old_staging.get(p) != v)
-            if changed_count == 0 and extractor_base.is_dir():
-                cur_base = snapshot(extractor_base, stop)
-                changed_count = sum(1 for p, v in cur_base.items() if old_base.get(p) != v)
+            changed_count = sum(len(_changed_files(base, initial, stop)) for base, initial in before.items())
             if changed_count > 0 and changed_count != last_count:
-                last_count = changed_count
                 progress(0, 0, f"{HANDOFF_READY}（已捕获 {changed_count} 个文件）")
+            last_count = changed_count
             next_scan = now_ts + 1.2
 
         rc = proc.poll()
         manual_done = job.finished.is_set()
-        auto_done = extracted and (now_ts - extracted_at >= 0.6)
         exited_done = rc is not None
 
-        if manual_done or auto_done or exited_done:
-            cur_staging = snapshot(staging_root, stop)
-            changed = {p for p, v in cur_staging.items() if old_staging.get(p) != v}
-            active_src_root = staging_root
-
-            if not changed and extractor_base.is_dir():
-                cur_base = snapshot(extractor_base, stop)
-                alt_changed = {p for p, v in cur_base.items() if old_base.get(p) != v}
-                if alt_changed:
-                    subdirs = {
-                        p.relative_to(extractor_base.resolve()).parts[0]
-                        for p in alt_changed
-                        if len(p.relative_to(extractor_base.resolve()).parts) > 1
-                    }
-                    if len(subdirs) == 1:
-                        sub_name = next(iter(subdirs))
-                        active_src_root = (extractor_base / sub_name).resolve()
-                        dest_root = (dest_root.parent / sub_name).resolve()
-                        job.root = dest_root
-                    else:
-                        active_src_root = extractor_base.resolve()
-                    changed = {p for p in alt_changed if p.is_relative_to(active_src_root)}
-
-            if not changed:
-                if rc not in (None, 0):
-                    raise RuntimeError(f"动态提取器异常退出（退出码 {rc}），未检测到新提取文件")
-                raise ValueError(
-                    "动态提取结束，但未在输出目录检测到新提取的立绘文件。"
-                )
-
-            migrated = _migrate_to_data_dir(
-                changed, active_src_root, dest_root, extractor_base, stop, progress
-            )
-            job.root = dest_root
-
+        if manual_done or exited_done:
             if job.stringhash:
                 maps_dir = (
                     (job.project_dir / "maps")
                     if getattr(job, "project_dir", None)
                     else (dest_root.parent.parent / "maps")
                 )
-                job.maps.extend(_collect_hash_maps(tool.parent, game.parent, maps_dir))
+                job.maps.extend(_collect_hash_maps(tool.parent, game_dir, maps_dir))
+
+            dest_root, migrated = _archive_outputs(
+                before, extractor_base, dest_root, archive.stem, stop, progress, log
+            )
+            if not migrated:
+                if rc not in (None, 0):
+                    raise RuntimeError(f"动态提取器异常退出（退出码 {rc}），未检测到新提取文件")
+                raise ValueError(
+                    "动态提取结束，但未在输出目录检测到新提取的立绘文件。"
+                )
+
+            job.root = dest_root
 
             log("success", f"已归档 {len(migrated)} 个解包文件至 {dest_root}")
             return migrated
 
-        if now_ts - start > max(600, job.timeout * 10):
-            raise TimeoutError("等待动态提取超时；若已有提取完成的目录，可直接拖入工作台打开")
         stop.wait(0.4)
