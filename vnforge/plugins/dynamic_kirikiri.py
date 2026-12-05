@@ -15,6 +15,7 @@ from ..intake import files
 from ..media import check
 
 HANDOFF_READY = "已监听到实时写出文件，提取完成后将自动归档至 ./data 并进入工坊"
+YUA_OPENED = "已打开 YuaExtract："
 HASH_LOG_NAMES = {
     "filenamehash.log",
     "directoryhash.log",
@@ -240,8 +241,9 @@ def extract(job, stop, log, progress):
         stdin=subprocess.DEVNULL,
         env={**os.environ, "YUA_LEGACY_WIN32": "1"},
     )
-    log("info", f"已打开 YuaExtract：{game.name} → {archive.name}")
-    progress(0, 0, f"外部窗口已打开，等待 {archive.name} 的输出")
+    opened = f"{YUA_OPENED}{game.name} → {archive.name}"
+    log("info", opened)
+    progress(0, 0, opened)
 
     tails: dict[Path, str] = {}
     last_count = 0

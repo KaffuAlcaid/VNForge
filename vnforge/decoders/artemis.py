@@ -68,7 +68,7 @@ def index(path, stop):
         if offset < 7 + size or offset + length > st.st_size:
             raise ValueError("PF8 文件范围无效")
         if (
-            raw.startswith((b"image/fg/", b"image/ev/", b"image/cg/"))
+            raw.startswith((b"image/fg/", b"image/ev/", b"image/cg/", b"ev/", b"cg/"))
             or raw in (GALLERY.encode(), NAMES.encode())
         ):
             name = raw.decode("utf-8")
@@ -76,15 +76,38 @@ def index(path, stop):
     return entries
 
 
-def volumes(main, stop):
-    try:
-        entries = index(main, stop)
-    except (OSError, ValueError):
-        return ()
-    if GALLERY not in entries:
-        return ()
+def _cg_png(name):
+    return name.removeprefix("image/").startswith(("ev/", "cg/")) and name.endswith(".png")
+
+
+def volumes(main, stop, asset_mode="sprite"):
     parts = sorted(main.parent.glob(main.name + ".[0-9][0-9][0-9]"))
-    return (main, *parts)
+    if asset_mode != "cg":
+        try:
+            return (main, *parts) if GALLERY in index(main, stop) else ()
+        except (OSError, ValueError):
+            return ()
+    usable = []
+    matched = False
+    for path in (main, *parts):
+        try:
+            entries = index(path, stop)
+        except (OSError, ValueError):
+            continue
+        usable.append(path)
+        if path == main and GALLERY in entries:
+            matched = True
+        if not matched:
+            for name, entry in entries.items():
+                if _cg_png(name):
+                    check(stop)
+                    try:
+                        image(name, entry, allow_zero_pos=True)
+                    except (OSError, ValueError):
+                        continue
+                    matched = True
+                    break
+    return tuple(usable) if matched else ()
 
 
 def gallery(data):
@@ -192,28 +215,23 @@ def image(name, entry, allow_zero_pos=False):
 def _cg_library(entries, names_map, job, stop, log, progress):
     from collections import defaultdict
 
-    ev_keys = sorted(
-        k for k in entries if k.startswith("image/ev/") and k.endswith(".png")
-    )
-    cg_keys = ev_keys or sorted(
-        k for k in entries if k.startswith("image/cg/") and k.endswith(".png")
-    )
+    cg_keys = sorted(k for k in entries if _cg_png(k))
     if not cg_keys:
         return []
     clusters = defaultdict(list)
     for idx, k in enumerate(cg_keys, 1):
         if idx % 32 == 0:
             check(stop)
-        parts = k.split("/")
+        parts = k.removeprefix("image/").split("/")
         stem = Path(parts[-1]).stem
-        folder = parts[2] if len(parts) > 3 else stem
+        folder = parts[1] if len(parts) > 2 else stem
         is_zoom = stem.lower().startswith("z") and not folder.lower().startswith("z")
 
         # Extract character token (e.g. ev_ivu_c01 -> ivu -> イヴ)
         m_role = re.match(r"^(?:ev|cg|hcg)[_-]([a-z0-9]+?)(?:[_-][a-z]?\d+.*)?$", folder, re.I)
         code = m_role[1].lower() if m_role else ""
         role = names_map.get(code) or (code.upper() if code else folder[:6].upper())
-        scene = (folder.upper() + (" (特写)" if is_zoom else "")) if len(parts) > 3 else stem[:6].upper()
+        scene = (folder.upper() + (" (特写)" if is_zoom else "")) if len(parts) > 2 else stem[:6].upper()
 
         try:
             im = image(k, entries[k], allow_zero_pos=True)
@@ -275,6 +293,8 @@ def library(job, stop, log, progress):
         if cg_sheets:
             log("success", f"已读取 {len(cg_sheets)} 组 CG 画布")
             return cg_sheets
+        if GALLERY not in entries:
+            raise ValueError("PF8 分卷中没有可读取的 CG 图像")
         log("warn", "未在 PF8 包内找到独立 CG 目录，回退读取立绘")
     table = gallery(entries[GALLERY].read(2 << 20).decode("utf-8-sig"))
     sheets, images = [], {}

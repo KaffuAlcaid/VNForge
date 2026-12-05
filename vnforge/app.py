@@ -38,7 +38,7 @@ from .intake import run
 from .loader import MANAGER
 from .media import Cancelled, check
 from .options import AboutDialog, Preferences, SettingsDialog
-from .plugins.dynamic_kirikiri import HANDOFF_READY
+from .plugins.dynamic_kirikiri import HANDOFF_READY, YUA_OPENED
 from .portraits import face_preview
 from .widgets import (
     DATA,
@@ -61,7 +61,9 @@ from .widgets import (
     tool,
 )
 
-FACE_GROUP_RE = re.compile(r"表情|眉|目|口|頬|顔|face|eye|mouth|brow|cheek|emo", re.I)
+FACE_GROUP_RE = re.compile(
+    r"表情|眉|目|口|嘴|頬|顔|脸|面部|face|eye|mouth|brow|cheek|blush|emo", re.I
+)
 OUTFIT_GROUP_RE = re.compile(r"服装|身体|造型|服|body|outfit|costume|cloth", re.I)
 VIRTUAL_OUTFIT_GROUP = ("__variant_outfit__",)
 VIRTUAL_SCALE_GROUP = ("__variant_scale__",)
@@ -510,8 +512,8 @@ class Workshop(QMainWindow):
 
     def settings(self) -> None:
         if SettingsDialog(self.prefs, self).exec():
-            if self.confirm.isVisible() and self.source and self.source.kind == "dynamic":
-                self._refresh_dynamic_tool_badge()
+            if not self.stop and self.confirm.isVisible() and self.source and self.source.kind == "dynamic":
+                self.found(self.source)
 
     def about(self) -> None:
         AboutDialog(self.prefs, self).exec()
@@ -521,6 +523,8 @@ class Workshop(QMainWindow):
 
         PluginCenterDialog(self.prefs, self).exec()
         self._refresh_exporter_button()
+        if not self.stop and self.confirm.isVisible() and self.source and self.source.kind == "dynamic" and self.origin_path:
+            self.open_path(self.origin_path)
 
     def _refresh_exporter_button(self) -> None:
         exporters = MANAGER.active_exporters()
@@ -790,13 +794,9 @@ class Workshop(QMainWindow):
         self.handoff.setEnabled(False)
         self.takeover_now_btn.setVisible(is_dyn)
         self.takeover_now_btn.setEnabled(False)
-        if job.mode == "dynamic":
+        if is_dyn:
             self.confirm_hint.setStyleSheet("")
-            self.confirm_hint.setText(
-                "已打开 YuaExtract：① 点击「步骤1」启动游戏后，将所需 .xp3（若立绘拆分为 char.xp3 + parts.xp3 等多包可一并拖入）拖入弹出的解包小窗；"
-                "② 如需还原文件名可继续步骤 2、3；③ 全部完成后关闭 YuaExtract 或点击下方「立即接管已写出文件」进入工作台。"
-                "（若汉化主程序注入失败，请取消后在主程序下拉框切换原版 EXE）"
-            )
+            self.confirm_hint.setText("正在启动 YuaExtract…")
             self.confirm_hint.show()
         self.start(
             "导入图层",
@@ -861,6 +861,12 @@ class Workshop(QMainWindow):
 
     def progress(self, n: int, total: int, text: str) -> None:
         self.status.setText(text if not total else f"{text} ({n}/{total})")
+        if text.startswith(YUA_OPENED) and self.job and self.job.mode == "dynamic":
+            self.confirm_hint.setText(
+                f"{text}\n① 点击「步骤1」启动游戏后，将所需 .xp3（若立绘拆分为 char.xp3 + parts.xp3 等多包可一并拖入）拖入弹出的解包小窗；"
+                "② 如需还原文件名可继续步骤 2、3；③ 全部完成后关闭 YuaExtract 或点击下方「立即接管已写出文件」进入工作台。"
+                "（若汉化主程序注入失败，请取消后在主程序下拉框切换原版 EXE）"
+            )
         if text.startswith(HANDOFF_READY) and self.job and self.job.mode == "dynamic":
             self.handoff.setEnabled(True)
             self.takeover_now_btn.setEnabled(True)

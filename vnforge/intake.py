@@ -67,6 +67,7 @@ class Job:
     selected_file: Path | None = None
     included: set[Path] | None = None
     asset_mode: str = "sprite"
+    reader_index: int = 0
 
 
 def files(root: Path, stop):
@@ -177,7 +178,7 @@ def run(job: Job, stop, log, progress):
 
         MANAGER.ensure_loaded()
         rec = MANAGER.records.get(job.adapter)
-        if not rec or not rec.decoders:
+        if not rec or not rec.enabled or not 0 <= job.reader_index < len(rec.decoders):
             raise ValueError(f"未找到已启用的解码插件：{job.adapter}")
         ctx = MANAGER.make_context(
             rec,
@@ -192,7 +193,7 @@ def run(job: Job, stop, log, progress):
             log=log,
             progress=progress,
         )
-        specs = rec.decoders[0].build_sheets(ctx)
+        specs = rec.decoders[job.reader_index].build_sheets(ctx)
         if not specs:
             raise ValueError(f"插件 {rec.manifest.name} 未返回任何可用画布")
         log("success", f"插件 {rec.manifest.name} 已加载 {len(specs)} 组画布")
@@ -203,7 +204,7 @@ def run(job: Job, stop, log, progress):
 
         MANAGER.ensure_loaded()
         rec = MANAGER.records.get(job.adapter)
-        if not rec or not rec.archives:
+        if not rec or not rec.enabled or not 0 <= job.reader_index < len(rec.archives):
             raise ValueError(f"未找到已启用的拆包插件：{job.adapter}")
         ctx = MANAGER.make_context(
             rec,
@@ -218,7 +219,7 @@ def run(job: Job, stop, log, progress):
             log=log,
             progress=progress,
         )
-        extracted = rec.archives[0].extract_archive(ctx)
+        extracted = rec.archives[job.reader_index].extract_archive(ctx)
         check(stop)
         if isinstance(extracted, Path):
             job.root = extracted.resolve()

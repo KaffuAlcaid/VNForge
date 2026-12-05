@@ -260,6 +260,8 @@ def read_sheet(member: Member, stop, cg_mode: bool = False) -> Sheet:
                 stack.append(seq)
             elif kind == 2 and not length and stack:
                 stack.pop()
+            elif (kind, index, x, y, lw, lh, blend, alpha, length) == (0, -1, 0, 0, 0, 0, 0, 1.0, 0):
+                continue
             elif kind == 0 and 0 < length <= 256 << 20:
                 validate_size((lw, lh))
                 if first + length > member.length or blend != 0 or not 0 <= alpha <= 1:

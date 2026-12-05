@@ -115,6 +115,7 @@ class Preferences:
         elif mode in ("ext_decoder", "ext_archive"):
             job.mode = mode
             job.adapter = getattr(source, "plugin_id", "")
+            job.reader_index = source.reader_index
             job.containers = source.containers
         elif mode in ("dynamic", "static"):
             chosen = archive or source.archives[0]

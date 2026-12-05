@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -22,6 +22,8 @@ PAIR = Struct("<II")
 MAX_RAW = 192 * 1024**2
 
 POSE_STEM_RE = re.compile(r"^([A-Za-z_]*?[A-Za-z]+)(\d+)(.*)$")
+base_re = re.compile(r"^(.+?)[_-]base(\d*)$", re.I)
+face_re = re.compile(r"^(.+?)[_-](?:face|f\d+)([_-]?\d*)$", re.I)
 
 
 def read_exact(f, n: int) -> bytes:
@@ -162,11 +164,11 @@ def probe(path: Path) -> Probe:
     if btype != 1 or n_parts == 0 or cw == 0 or ch == 0:
         return Probe(path, info, "other", (0, 0, 0, 0), 0)
 
-    raw_ratio = info.raw / (w * h * 4)
+    block_ratio = (info.raw / max(1, len(nz))) / (w * h * 4)
     full_plate = (
         cw >= w * 0.96
         and ch >= h * 0.96
-        and (n_parts <= 6 or raw_ratio >= 0.85)
+        and (n_parts <= 6 or block_ratio >= 0.85)
     )
     if full_plate:
         kind = "plate" if (w >= 600 and h >= 450 and w >= h) else "other"
@@ -179,11 +181,11 @@ def probe(path: Path) -> Probe:
         and ch >= cw * 0.78
         and cw <= w * 0.96
         and n_parts >= 10
-        and raw_ratio < 0.88
+        and block_ratio < 0.88
     ):
         return Probe(path, info, "body", (bx, by, cw, ch), n_parts)
 
-    if cw <= w * 0.85 and ch <= h * 0.80 and n_parts >= 2 and raw_ratio < 0.45:
+    if cw <= w * 0.85 and ch <= h * 0.80 and n_parts >= 2 and block_ratio < 0.45:
         return Probe(path, info, "patch", (bx, by, cw, ch), n_parts)
 
     return Probe(path, info, "other", (bx, by, cw, ch), n_parts)
@@ -249,7 +251,10 @@ def render(info: Info, indices):
             raise ValueError("G00 调色板索引越界")
         return Image.fromarray(pal[:, [2, 1, 0, 3]][ids])
     canvas = Image.new("RGBA", info.size)
-    for i in indices:
+    active_indices = [i for i in indices if i < len(info.blocks) and info.blocks[i][1]]
+    for block_pos, i in enumerate(active_indices):
+        target = canvas if block_pos == 0 else Image.new("RGBA", info.size)
+        has_tiles = False
         for (x, y, r, b), pos in parts(info, i, data):
             n = (r - x) * (b - y) * 4
             tile = Image.frombytes(
@@ -259,7 +264,10 @@ def render(info: Info, indices):
                 "raw",
                 "BGRA",
             )
-            canvas.paste(tile, (x, y))
+            target.paste(tile, (x, y))
+            has_tiles = True
+        if block_pos > 0 and has_tiles:
+            canvas.alpha_composite(target)
     return canvas
 
 
@@ -357,62 +365,63 @@ def _infer_role_and_pose(stem: str, shared_prefix: str) -> tuple[str, str]:
     return role, pose_key
 
 
-def _build_sprite_sheets(bodies: list[Probe], patches: list[Probe]) -> list[Sheet]:
-    # 1. Detect split base + face sprite series geometrically & by stem structure
-    base_re = re.compile(r"^(.+?)[_-]?base(\d*)$", re.I)
-    face_re = re.compile(r"^(.+?)[_-]?(?:face|f\d+)([_-]?\d+)$", re.I)
+def _region_anchors(info: Info):
+    return {(r[0], r[1], r[4], r[5]) for r, (_, size) in zip(info.regions, info.blocks) if size}
 
+
+def _build_sprite_sheets(bodies: list[Probe], patches: list[Probe]) -> list[Sheet]:
     paired_bodies: set[Path] = set()
     split_poses: dict[tuple[str, tuple[int, int]], list[Probe]] = defaultdict(list)
-    body_groups_by_char: dict[tuple[str, tuple[int, int]], list[tuple[str, Probe]]] = defaultdict(list)
 
     for b in bodies:
         m = base_re.match(b.path.stem)
         if m:
-            prefix, num = m[1], m[2]
-            pose_group = num[:-1] if len(num) > 1 else num
-            pose_id = f"{prefix}_{pose_group}".upper() if pose_group else prefix.upper()
-            split_poses[pose_id, b.info.size].append(b)
-            # Also index by normalized stem prefix for face matching
-            norm_char = re.sub(r"\d+$", "", prefix).rstrip("_-").upper()
-            body_groups_by_char[norm_char, b.info.size].append((pose_id, b))
+            prefix = m[1].rstrip("_-").upper()
+            split_poses[prefix, b.info.size].append(b)
 
     pose_faces: dict[tuple[str, tuple[int, int]], list[Probe]] = defaultdict(list)
     if split_poses:
         for p in patches:
+            if p.path.stem.startswith("_"):
+                continue
             fm = face_re.match(p.path.stem)
             if not fm:
                 continue
             f_prefix = fm[1].rstrip("_-").upper()
-            # Match either exact pose_id or character-level prefix on same canvas
-            matched_poses = set()
+            pw_c, ph_c = p.info.size
             for (pose_id, sz), b_list in split_poses.items():
-                if sz != p.info.size:
+                bw_c, bh_c = sz
+                if (pw_c != bw_c or ph_c > bh_c or p.path.parent != b_list[0].path.parent
+                        or f_prefix not in (pose_id, pose_id.removeprefix("F_"))):
                     continue
-                b0_prefix = base_re.match(b_list[0].path.stem)[1].rstrip("_-").upper()
-                norm_b0 = re.sub(r"\d+$", "", b0_prefix).rstrip("_-")
-                if f_prefix == b0_prefix or f_prefix == norm_b0 or pose_id.startswith(f_prefix + "_"):
-                    # Verify patch sits inside upper 65% of body canvas
-                    bx, by, cw, ch = b_list[0].box
-                    px, py, pw, ph = p.box
-                    if py + ph <= by + ch * 0.72 and px + pw > bx and px < bx + cw:
-                        matched_poses.add((pose_id, sz))
-            for key in matched_poses:
-                pose_faces[key].append(p)
+                if ph_c < bh_c:
+                    anchors = _region_anchors(p.info)
+                    if not anchors or any(_region_anchors(b.info) != anchors for b in b_list):
+                        continue
+                px, py, pw, ph = p.box
+                if any(py + ph <= by + ch * 0.75 and px + pw > bx and px < bx + cw
+                       for bx, by, cw, ch in (b.box for b in b_list)):
+                    pose_faces[pose_id, sz].append(p)
 
     sheets: list[Sheet] = []
     all_body_stems = [b.path.stem for b in bodies]
     shared = _common_alpha_prefix(all_body_stems)
 
     for (pose_id, sz), b_list in sorted(split_poses.items()):
-        f_list = pose_faces.get((pose_id, sz), [])
-        if not f_list and len(b_list) == 1:
-            continue
+        # Prefer a pose's own bank over its shorter counterpart with the same suffix.
+        banks = {}
+        for fp in sorted(pose_faces.get((pose_id, sz), []), key=lambda p: p.path.stem.casefold()):
+            fm = face_re.fullmatch(fp.path.stem)
+            suffix = fp.path.stem[len(fm[1]):].lstrip("_-").casefold()
+            if suffix not in banks or fm[1].upper() == pose_id:
+                banks[suffix] = fp
+        f_list = list(banks.values())
         for b in b_list:
             paired_bodies.add(b.path)
         role, _ = _infer_role_and_pose(b_list[0].path.stem, shared)
+        b_list_sorted = sorted(b_list, key=lambda x: x.path.stem.casefold())
         layers: list[Layer] = []
-        for idx, b in enumerate(b_list):
+        for idx, b in enumerate(b_list_sorted):
             layers.append(
                 Layer(
                     G00Asset(b.info, -1, b.box),
@@ -421,46 +430,37 @@ def _build_sprite_sheets(bodies: list[Probe], patches: list[Probe]) -> list[Shee
                     0,
                     0,
                     255,
-                    0,
+                    idx,
                     "精确",
                     visible=(idx == 0),
                 )
             )
-        face_rank = 1
-        for fp in f_list:
-            block_ids = [i for i, (_, bsz) in enumerate(fp.info.blocks) if bsz]
-            if len(block_ids) > 1:
-                for bi in block_ids:
-                    layers.append(
-                        Layer(
-                            G00Asset(fp.info, bi, fp.box),
-                            f"{fp.path.stem}_{bi + 1:02d}",
-                            ("表情",),
-                            0,
-                            0,
-                            255,
-                            face_rank,
-                            "精确",
-                            visible=(face_rank == 1),
-                        )
-                    )
-                    face_rank += 1
+
+        blocks = {fp: [i for i, (_, size) in enumerate(fp.info.blocks) if size] for fp in f_list}
+        # Place the complete expression first. Smaller lower-face banks can be
+        # switched independently, as can a single local tint or overlay.
+        f_list.sort(key=lambda fp: (len(blocks[fp]) <= 1, -fp.box[2] * fp.box[3],
+                                    fp.path.stem.casefold()))
+        primary = f_list[0] if f_list else None
+        frame_counts = Counter()
+        for pack_idx, fp in enumerate(f_list):
+            frames = blocks[fp]
+            if not pack_idx:
+                group = "表情"
+            elif len(frames) == 1 and fp.box[2] * fp.box[3] < primary.box[2] * primary.box[3]:
+                group = "脸红"
+            elif len(frames) > 1 and fp.box[1] >= primary.box[1] + primary.box[3] * 0.30:
+                group = "嘴型"
             else:
-                layers.append(
-                    Layer(
-                        G00Asset(fp.info, -1, fp.box),
-                        fp.path.stem,
-                        ("表情",),
-                        0,
-                        0,
-                        255,
-                        face_rank,
-                        "精确",
-                        visible=(face_rank == 1),
-                    )
-                )
-                face_rank += 1
-        sheets.append(Sheet(role, pose_id, sz, layers, b_list[0].path))
+                group = "表情" if len(frames) == 1 else f"表情部件 {pack_idx + 1}"
+            for bi in frames:
+                frame_counts[group] += 1
+                layers.append(Layer(
+                    G00Asset(fp.info, bi, fp.box),
+                    f"{group} {frame_counts[group]:02d}", (group,), 0, 0, 255,
+                    len(layers), "精确", visible=(not pack_idx and bi == frames[0]),
+                ))
+        sheets.append(Sheet(role, pose_id, sz, layers, b_list_sorted[0].path))
 
     # 2. Group remaining self-contained cutout sprites structurally:
     # Determine per (role, prefix, canvas_size) whether digits encode expression
@@ -625,16 +625,36 @@ def _build_cg_sheets(plates: list[Probe], patches: list[Probe]) -> list[Sheet]:
 
 def library(job, stop, log, progress):
     asset_mode = getattr(job, "asset_mode", "sprite")
-    explicit_single = len(job.containers) == 1 and job.root.is_file()
+    containers = job.containers
+    explicit_single = len(containers) == 1 and job.root.is_file()
+    chosen_body = None
+    if explicit_single and asset_mode == "sprite":
+        selected = containers[0]
+        spec = base_re.fullmatch(selected.stem)
+        if spec:
+            prefix = spec[1].casefold()
+            face_prefixes = {prefix, prefix.removeprefix("f_")}
+            siblings = []
+            for p in selected.parent.iterdir():
+                check(stop)
+                if p.suffix.lower() != ".g00" or p.is_symlink() or not p.is_file():
+                    continue
+                body = base_re.fullmatch(p.stem)
+                face = face_re.fullmatch(p.stem)
+                if (body and body[1].casefold() == prefix) or (face and face[1].casefold() in face_prefixes):
+                    siblings.append(p)
+            if len(siblings) > 1:
+                containers = sorted(siblings)
+                chosen_body, explicit_single = selected, False
 
     bodies: list[Probe] = []
     patches: list[Probe] = []
     plates: list[Probe] = []
     fallback: list[Probe] = []
     failed = 0
-    total = len(job.containers)
+    total = len(containers)
 
-    for n, p in enumerate(job.containers, 1):
+    for n, p in enumerate(containers, 1):
         if n % 32 == 0 or n == 1 or n == total:
             check(stop)
             progress(n, total, "正在扫描 G00 图像结构")
@@ -647,9 +667,13 @@ def library(job, stop, log, progress):
             if failed <= 10:
                 log("warn", f"{p.name}：{e}")
             continue
-        if pr.kind == "body":
+        # A named base can reach the canvas edges, even when it has few tiles.
+        tiled = pr.info.version == 2 and pr.n_parts > 0
+        if pr.kind == "body" or (tiled and base_re.fullmatch(p.stem)):
             bodies.append(pr)
-        elif pr.kind == "patch":
+        elif pr.kind == "patch" or (tiled and pr.n_parts == 1 and face_re.fullmatch(p.stem)
+                                    and pr.box[2] <= pr.info.size[0] * 0.85
+                                    and pr.box[3] <= pr.info.size[1] * 0.80):
             patches.append(pr)
         elif pr.kind == "plate":
             plates.append(pr)
@@ -684,6 +708,16 @@ def library(job, stop, log, progress):
 
     if not sheets:
         raise ValueError("该目录中没有可读取的 G00 立绘或 CG")
+
+    if chosen_body is not None:
+        for sheet in sheets:
+            if any(l.group == ("服装",) and l.asset.info.path == chosen_body for l in sheet.layers):
+                sheet.layers = [
+                    replace(l, visible=l.asset.info.path == chosen_body) if l.group == ("服装",) else l
+                    for l in sheet.layers
+                ]
+                return [sheet]
+        raise ValueError(f"未能读取所选立绘：{chosen_body.name}")
 
     mode_label = "CG" if asset_mode == "cg" else "立绘"
     log("success", f"G00（{mode_label}）：已整理 {len(sheets)} 个画布")

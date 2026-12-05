@@ -10,6 +10,7 @@ import zlib
 from .decoders.xp3 import XP3_MAGIC, read_xp3_index
 from .media import check, data_root, folder_tag, sanitize_folder_name, sniff, unpacked_dir
 from .plugins.dynamic_kirikiri import pe32
+from .plugins.static_cli import static_cache_ready, static_decoder
 
 XP3 = XP3_MAGIC
 RASTER = {"PNG", "JPEG", "BMP", "WEBP", "TLG0", "TLG5", "TLG6"}
@@ -142,6 +143,16 @@ class Source:
     selected_name: str = ""
     asset_mode: str = "sprite"
     plugin_id: str = ""
+    reader_index: int = 0
+
+
+def _plugin_source(hit, target: Path, tag: str, asset_mode: str) -> Source:
+    mode, rec, reader, result = hit
+    readers = rec.archives if mode == "ext_archive" else rec.decoders
+    return Source(
+        mode, target, containers=result.containers or (target,), selected_name=tag,
+        asset_mode=asset_mode, plugin_id=rec.manifest.id, reader_index=readers.index(reader),
+    )
 
 
 def head(p: Path) -> bytes:
@@ -303,7 +314,7 @@ def pfs_source(path: Path, origin: Path, stop, asset_mode: str = "sprite"):
     from .decoders.artemis import volumes
 
     main = path.with_suffix("") if re.fullmatch(r"\.\d{3}", path.suffix) else path
-    if parts := volumes(main, stop):
+    if parts := volumes(main, stop, asset_mode):
         return Source("artemis", origin, containers=parts, asset_mode=asset_mode)
     return None
 
@@ -345,12 +356,12 @@ def _xp3_needs_dynamic(archive: Path, games: list[Path]) -> bool:
     known_static = any(p.name.casefold() == "dracuriot.exe" for p in games)
     if known_static:
         return False
-    if has_sig(archive) or hx_archive(archive):
+    if hx_archive(archive):
         return True
     try:
         state, _ = read_xp3_index(archive)
     except (OSError, ValueError):
-        return bool(games)
+        return has_sig(archive) or bool(games)
     return state in ("hxv4", "encrypted")
 
 
@@ -366,15 +377,7 @@ def installation(
         from .loader import MANAGER
 
         if hit := MANAGER.probe_best(root, asset_mode, stop, min_score=85):
-            p_mode, p_rec, _p_inst, p_res = hit
-            return Source(
-                p_mode,
-                root,
-                containers=p_res.containers or (root,),
-                selected_name=tag,
-                asset_mode=asset_mode,
-                plugin_id=p_rec.manifest.id,
-            )
+            return _plugin_source(hit, root, tag, asset_mode)
     if selected is None and (s := circus(root, stop, asset_mode)):
         s.selected_name = tag
         return s
@@ -421,7 +424,12 @@ def installation(
             b = head(p)
             if b.startswith(XP3):
                 archives.append(p)
-            elif selected is None and b.startswith(b"pf8") and suffix == ".pfs":
+            elif selected is None and b.startswith(b"pf8") and (
+                suffix == ".pfs" or (
+                    asset_mode == "cg" and re.search(r"\.pfs\.\d{3}$", p.name, re.I)
+                    and not head(p.with_suffix("")).startswith(b"pf8")
+                )
+            ):
                 if s := pfs_source(p, root, stop, asset_mode):
                     s.selected_name = tag
                     return s
@@ -475,6 +483,8 @@ def installation(
                     softpal_pacs.append(p)
                 else:
                     other.append(p)
+            elif static_decoder(p, b):
+                other.append(p)
             elif suffix in ARCHIVES - {".dat"}:
                 if asset_mode == "sprite" and (
                     (selected == p and suffix == ".arc")
@@ -499,7 +509,7 @@ def installation(
                             asset_mode="cg",
                         )
                 other.append(p)
-    if asset_mode == "cg":
+    if asset_mode == "cg" and (selected is None or selected.suffix.lower() == ".arc"):
         arc_candidates = (
             [selected]
             if (selected is not None and selected.suffix.lower() == ".arc")
@@ -610,7 +620,7 @@ def installation(
         archives.sort(key=lambda p: archive_score(p, asset_mode), reverse=True)
         target = archives[0]
         portable_unpacked = unpacked_dir(tag, target.stem)
-        if _has_raster_files(portable_unpacked, stop):
+        if static_cache_ready(portable_unpacked, target, stop):
             return Source(
                 "directory",
                 portable_unpacked,
@@ -624,13 +634,20 @@ def installation(
         )
         for output_name in output_names:
             legacy_unpacked = root / output_name / target.stem
-            if _has_raster_files(legacy_unpacked, stop):
+            if (_has_raster_files(legacy_unpacked, stop) if dynamic
+                    else static_cache_ready(legacy_unpacked, target, stop)):
                 return Source(
                     "directory",
                     legacy_unpacked,
                     selected_name=tag,
                     asset_mode=asset_mode,
                 )
+        if dynamic and selected is None:
+            # Some readers recognize a particular XP3, not its installation folder.
+            from .loader import MANAGER
+
+            if hit := MANAGER.probe_best(target, asset_mode, stop, min_score=85):
+                return _plugin_source(hit, target, tag, asset_mode)
         return Source(
             "dynamic" if dynamic else "static",
             root,
@@ -643,21 +660,13 @@ def installation(
         from .loader import MANAGER
 
         if hit := MANAGER.probe_best(root, asset_mode, stop, min_score=1):
-            p_mode, p_rec, _p_inst, p_res = hit
-            return Source(
-                p_mode,
-                root,
-                containers=p_res.containers or (root,),
-                selected_name=tag,
-                asset_mode=asset_mode,
-                plugin_id=p_rec.manifest.id,
-            )
+            return _plugin_source(hit, root, tag, asset_mode)
     if other:
         sorted_other = tuple(
             sorted(other, key=lambda p: archive_score(p, asset_mode), reverse=True)
         )
         portable_unpacked = unpacked_dir(tag, sorted_other[0].stem)
-        if _has_raster_files(portable_unpacked, stop):
+        if static_cache_ready(portable_unpacked, sorted_other[0], stop):
             return Source(
                 "directory",
                 portable_unpacked,
@@ -716,15 +725,7 @@ def discover(path: str | Path, stop, asset_mode: str = "sprite") -> Source:
         from .loader import MANAGER
 
         if hit := MANAGER.probe_best(path, asset_mode, stop, min_score=85):
-            p_mode, p_rec, _p_inst, p_res = hit
-            return Source(
-                p_mode,
-                path,
-                containers=p_res.containers or (path,),
-                selected_name=tag,
-                asset_mode=asset_mode,
-                plugin_id=p_rec.manifest.id,
-            )
+            return _plugin_source(hit, path, tag, asset_mode)
         if b.startswith(b"pf8"):
             if s := pfs_source(path, path, stop, asset_mode):
                 return _with_meta(s, tag, asset_mode)
@@ -825,20 +826,13 @@ def discover(path: str | Path, stop, asset_mode: str = "sprite") -> Source:
         if sniff(b, path.suffix) in RASTER or sniff(b, path.suffix).startswith("EXTIMG:"):
             return Source("image", path, selected_name=tag, asset_mode=asset_mode)
         if hit := MANAGER.probe_best(path, asset_mode, stop, min_score=1):
-            p_mode, p_rec, _p_inst, p_res = hit
-            return Source(
-                p_mode,
-                path,
-                containers=p_res.containers or (path,),
-                selected_name=tag,
-                asset_mode=asset_mode,
-                plugin_id=p_rec.manifest.id,
-            )
+            return _plugin_source(hit, path, tag, asset_mode)
         if path.suffix.lower() == ".exe":
             path = path.parent
         elif (
             b.startswith(XP3)
-            or path.suffix.lower() in ARCHIVES
+            or static_decoder(path, b)
+            or path.suffix.lower() in ARCHIVES - {".dat"}
             or b.startswith(b"PK\x03\x04")
         ):
             if s := installation(path.parent, stop, path, name_hint=tag, asset_mode=asset_mode):
